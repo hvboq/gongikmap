@@ -3,20 +3,26 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>공익맵 — 내 주소 기준 사회복무 기관 거리 조회</title>
+  <title>공익맵 — 사회복무요원 통근·경쟁률 조회</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <div class="container">
     <header class="header">
       <h1>공익맵 <span class="badge">v2</span></h1>
-      <p class="subtitle">내 주소 기준으로 선택한 지역의 사회복무요원 복무기관을 직선거리 순으로 정렬하고 차량·대중교통 소요시간을 확인합니다.</p>
+      <p class="subtitle">지역별 사회복무요원 복무기관의 통근 거리와 소집일별 경쟁률을 확인합니다.</p>
     </header>
+
+    <div class="view-tabs" role="tablist" aria-label="조회 방식">
+      <button type="button" role="tab" id="commute-tab" aria-controls="commute-panel" aria-selected="true">2027 티오 · 통근 조회</button>
+      <button type="button" role="tab" id="competition-tab" aria-controls="competition-panel" aria-selected="false" tabindex="-1">복무지 경쟁률 · 스택 분석</button>
+    </div>
 
     <section class="card search-card" aria-label="기관 검색">
       <form id="search-form" class="search-form" novalidate>
         <div class="field field-address">
           <label for="address-input">내 주소</label>
+          <span class="competition-only hint" id="distance-hint">선택 입력 · 직선거리 계산에 사용</span>
           <input
             id="address-input"
             name="address"
@@ -41,7 +47,7 @@
           </select>
         </div>
 
-        <div class="field field-limit">
+        <div class="field field-limit commute-only">
           <label for="limit-select">표시 개수</label>
           <select id="limit-select" name="limit">
             <option value="10" selected>상위 10개</option>
@@ -50,18 +56,44 @@
           </select>
         </div>
 
-        <div class="field field-action">
+        <div class="field field-action commute-only">
           <button id="search-btn" type="submit">검색</button>
+        </div>
+
+        <div class="competition-only competition-params">
+          <div class="field">
+            <label for="comp-year">접수년도</label>
+            <select id="comp-year">
+              <option value="2026">2026(2027 소집)</option>
+              <option value="2025">2025(2026 소집)</option>
+              <option value="2024">2024(2025 소집)</option>
+              <option value="2023">2023(2024 소집)</option>
+              <option value="2022">2022(2023 소집)</option>
+              <option value="2021">2021(2022 소집)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="comp-round">회차</label>
+            <select id="comp-round"><option value="1">재학생입영원</option><option value="2">본인선택</option></select>
+          </div>
+          <div class="field">
+            <label for="comp-stack">내 보유 스택</label>
+            <select id="comp-stack">
+              <option value="">미지정</option><option value="0">0스택</option><option value="1">1스택</option>
+              <option value="2">2스택</option><option value="3">3스택+</option>
+            </select>
+          </div>
+          <button type="submit" id="competition-submit" class="primary-action">경쟁률 조회</button>
         </div>
 
         <div class="filter-bar">
           <div class="filter-header">
-            <span class="filter-title">필터 (2027년 티오 및 배정 제한 제외)</span>
+            <span class="filter-title">공익 유형 필터 · 배정 제한 기관 제외</span>
             <button type="button" id="filter-reset-btn" class="filter-reset hidden">초기화</button>
           </div>
           <div class="filter-chips" role="group" aria-label="공익 유형 필터">
-            <label class="filter-chip filter-chip-2027 is-checked"><input type="checkbox" id="only-2027-input" checked /><span>2027년 티오만</span></label>
-            <span class="filter-divider" aria-hidden="true"></span>
+            <label class="filter-chip filter-chip-2027 is-checked commute-only"><input type="checkbox" id="only-2027-input" checked /><span>2027년 티오만</span></label>
+            <span class="filter-divider commute-only" aria-hidden="true"></span>
             <label class="filter-chip"><input type="checkbox" name="filter" value="mental" /><span>정신과 (정공)</span></label>
             <label class="filter-chip"><input type="checkbox" name="filter" value="spine" /><span>허리·척추 (허공)</span></label>
             <label class="filter-chip"><input type="checkbox" name="filter" value="criminal" /><span>범죄이력 (범공)</span></label>
@@ -73,9 +105,11 @@
           </div>
         </div>
       </form>
-      <p class="hint">차량·대중교통 경로는 API 쿼터 절약을 위해 직선거리 상위 N개 기관에 대해서만 조회합니다.</p>
+      <p class="hint commute-only">차량·대중교통 경로는 직선거리 상위 N개 기관에 대해서만 조회합니다.</p>
     </section>
 
+    <div id="region-error" class="banner banner-error hidden" role="alert"></div>
+    <div id="commute-panel" role="tabpanel" aria-labelledby="commute-tab">
     <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
 
     <div id="odsay-banner" class="banner banner-info hidden" role="status">
@@ -115,11 +149,45 @@
       <div id="empty-state" class="empty-state hidden">조건에 맞는 기관이 없습니다.</div>
     </section>
 
+    </div>
+
+    <section id="competition-panel" role="tabpanel" aria-labelledby="competition-tab" hidden>
+      <div id="comp-status" role="status" aria-live="polite"></div>
+      <dl class="competition-summary card" id="comp-summary" hidden></dl>
+      <section class="card results-card" id="comp-results" aria-label="소집일별 경쟁률" hidden>
+        <div class="competition-toolbar">
+          <div class="field"><label for="comp-search">기관명 검색</label><input id="comp-search" type="search" placeholder="기관명 입력" /></div>
+          <div class="field"><label for="comp-sort">정렬</label>
+            <select id="comp-sort">
+              <option value="odds" disabled>내 스택 확률순</option>
+              <option value="low" selected>1지망 경쟁률 낮은순</option><option value="high">1지망 경쟁률 높은순</option>
+              <option value="distance" disabled>직선거리순</option><option value="date">소집일순</option>
+            </select>
+          </div>
+          <label class="filter-chip"><input id="comp-second" type="checkbox" />2지망 상세 보기</label>
+        </div>
+        <p id="comp-count" class="hint result-count" role="status"></p>
+        <div class="table-wrap"><table class="results-table" id="comp-table">
+          <thead><tr id="comp-head"></tr></thead><tbody id="comp-body"></tbody>
+        </table></div>
+        <div id="comp-empty" class="empty-state" hidden></div>
+      </section>
+    </section>
+
+    <dialog id="institution-history" aria-labelledby="history-title">
+      <div class="history-heading">
+        <h2 id="history-title"></h2>
+        <form method="dialog"><button type="submit" class="secondary-action" autofocus>닫기</button></form>
+      </div>
+      <div id="history-content"></div>
+    </dialog>
+
     <footer class="footer">
       데이터 출처: 공익모아(gongikmoa) · Kakao Local/Mobility/PublicTraffic
     </footer>
   </div>
 
+  <script src="/competition.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

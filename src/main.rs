@@ -1,3 +1,4 @@
+mod competition;
 mod service;
 
 use std::collections::HashMap;
@@ -72,6 +73,20 @@ fn handle_request(request: Request, backend: &Backend) {
         "/favicon.ico" => {
             let _ = request.respond(Response::empty(204));
         }
+        "/competition.js" => serve_static(
+            request,
+            "web/competition.js",
+            include_bytes!("../web/competition.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "/api/competition" => respond_result(
+            request,
+            competition::competition(backend, &parse_query(query_str)),
+        ),
+        "/api/institution-history" => respond_result(
+            request,
+            competition::history(backend, &parse_query(query_str)),
+        ),
         "/api/sigungus" => match backend.fetch_sigungus() {
             Ok(resp) => respond_json(request, 200, &resp),
             Err(e) => respond_json(
@@ -145,17 +160,20 @@ fn handle_request(request: Request, backend: &Backend) {
                 }
             };
 
-            match backend.search(address, sigungu_code, limit, &filters, only_2027) {
-                Ok(resp) => respond_json(request, 200, &resp),
-                Err(SearchError::BadRequest(msg)) => {
-                    respond_json(request, 400, &json!({ "error": msg }))
-                }
-                Err(SearchError::Upstream(msg)) => {
-                    respond_json(request, 502, &json!({ "error": msg }))
-                }
-            }
+            respond_result(
+                request,
+                backend.search(address, sigungu_code, limit, &filters, only_2027),
+            );
         }
         _ => respond_json(request, 404, &json!({ "error": "Not found" })),
+    }
+}
+
+fn respond_result<T: serde::Serialize>(request: Request, result: Result<T, SearchError>) {
+    match result {
+        Ok(resp) => respond_json(request, 200, &resp),
+        Err(SearchError::BadRequest(msg)) => respond_json(request, 400, &json!({ "error": msg })),
+        Err(SearchError::Upstream(msg)) => respond_json(request, 502, &json!({ "error": msg })),
     }
 }
 

@@ -116,7 +116,8 @@ body {
   box-shadow: 0 0 0 3px rgba(36, 99, 235, 0.14);
 }
 
-#search-btn {
+#search-btn,
+.primary-action {
   height: 40px;
   border: none;
   border-radius: 7px;
@@ -128,7 +129,8 @@ body {
   transition: background 0.15s ease;
 }
 
-#search-btn:hover:not(:disabled) {
+#search-btn:hover:not(:disabled),
+.primary-action:hover:not(:disabled) {
   background: var(--primary-hover);
 }
 
@@ -432,10 +434,142 @@ body {
   display: none !important;
 }
 
+[hidden],
+body:not(.competition-active) .competition-only,
+.competition-active .commute-only {
+  display: none !important;
+}
+
+.view-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--border);
+}
+
+.view-tabs button {
+  padding: 10px 14px;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.view-tabs button[aria-selected="true"] {
+  border-bottom-color: var(--primary);
+  color: var(--primary-hover);
+}
+
+.competition-active .search-form {
+  grid-template-columns: 2fr 1fr 1fr;
+}
+
+.competition-params,
+.competition-toolbar {
+  display: grid;
+  gap: 10px;
+  align-items: end;
+}
+
+.competition-params {
+  grid-column: 1 / -1;
+  grid-template-columns: 1fr 1fr 1fr minmax(100px, auto);
+}
+
+#distance-hint { margin: 0; }
+#comp-status:not(:empty) { padding: 12px 0; }
+
+.competition-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 12px;
+  margin: 0 0 12px;
+  padding: 14px 16px;
+}
+
+.competition-summary dt,
+.competition-summary small { font-size: .8rem; color: var(--muted); }
+.competition-summary dd { margin: 2px 0 0; font-size: 1.2rem; font-weight: 700; }
+.competition-summary small { display: block; font-weight: 400; }
+
+.competition-toolbar {
+  grid-template-columns: minmax(140px, 1fr) minmax(140px, 230px) auto;
+  padding: 14px 16px 0;
+}
+
+.competition-toolbar .filter-chip { align-self: end; min-height: 40px; }
+.result-count { margin: 8px 16px; }
+.stack-counts, .rate-badge, #comp-table time { white-space: nowrap; }
+.rate-badge {
+  display: inline-block;
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--pill-bg);
+  font-size: .83rem;
+  font-weight: 600;
+}
+.rate-high { color: var(--error-text); background: var(--error-bg); }
+.rate-low { color: var(--info-text); background: var(--info-bg); }
+.odds-safe { color: #166534; background: #ecfdf3; }
+.odds-contended { color: var(--warn-pill-text); background: var(--warn-pill-bg); }
+.institution-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--primary-hover);
+  text-align: inherit;
+  font: inherit;
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.empty-actions { display: flex; justify-content: center; gap: 8px; flex-wrap: wrap; }
+.secondary-action {
+  padding: 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--info-text);
+  background: var(--card);
+  font: inherit;
+  cursor: pointer;
+}
+.secondary-action:hover { border-color: var(--primary); }
+
+#institution-history {
+  width: min(790px, calc(100% - 24px));
+  max-height: 84vh;
+  overflow: auto;
+  padding: 0 18px 18px;
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+#institution-history::backdrop { background: rgba(15, 23, 42, .54); }
+.history-heading {
+  position: sticky;
+  top: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 0;
+  background: var(--card);
+  border-bottom: 1px solid var(--border);
+}
+.history-heading h2 { margin: 0; font-size: 1.15rem; }
+#history-content h3 { margin: 18px 0 8px; font-size: 1rem; }
+
 @media (max-width: 920px) {
   .search-form {
     grid-template-columns: 1fr 1fr;
   }
+
+  .competition-active .search-form { grid-template-columns: 1fr 1fr; }
 
   .field-address {
     grid-column: 1 / -1;
@@ -443,6 +577,9 @@ body {
 }
 
 @media (max-width: 680px) {
+  .view-tabs button { flex: 1; font-size: .85rem; padding: 8px 4px; }
+  .competition-params, .competition-toolbar { grid-template-columns: 1fr 1fr; }
+  .competition-toolbar .filter-chip { justify-self: start; grid-column: 1 / -1; min-height: 32px; }
   .container {
     padding: 14px 12px 32px;
   }
