@@ -1,4 +1,6 @@
+mod commute_zone;
 mod competition;
+mod route_detail;
 mod service;
 
 use std::collections::HashMap;
@@ -17,6 +19,7 @@ fn main() {
     let bind_addr = format!("{host}:{port}");
 
     let kakao_key = KakaoKey::load();
+    let zone_routes = commute_zone::RouteCache::new(kakao_key.as_str().is_some());
     let backend = Arc::new(Backend::new(kakao_key));
 
     let server = Server::http(&bind_addr).unwrap_or_else(|e| {
@@ -30,21 +33,17 @@ fn main() {
         for _ in 0..8 {
             let server = Arc::clone(&server);
             let backend = Arc::clone(&backend);
+            let zone_routes = &zone_routes;
             scope.spawn(move || {
                 while let Ok(request) = server.recv() {
-                    handle_request(request, &backend);
+                    handle_request(request, &backend, zone_routes);
                 }
             });
         }
     });
 }
 
-fn handle_request(request: Request, backend: &Backend) {
-    if *request.method() != Method::Get {
-        respond_json(request, 405, &json!({ "error": "Method not allowed" }));
-        return;
-    }
-
+fn handle_request(mut request: Request, backend: &Backend, routes: &commute_zone::RouteCache) {
     let raw_url = request.url().to_string();
     let (path, query_str) = match raw_url.split_once('?') {
         Some((p, q)) => (p, q),
@@ -52,6 +51,33 @@ fn handle_request(request: Request, backend: &Backend) {
     };
 
     match path {
+        "/api/commute-zone" | "/api/route-detail" => {
+            let params = match request.method() {
+                Method::Get => Ok(parse_query(query_str)),
+                Method::Post => commute_zone::read_params(request.as_reader()),
+                _ => return respond_json(request, 405, &json!({ "error": "Method not allowed" })),
+            };
+            if path == "/api/commute-zone" {
+                respond_result(
+                    request,
+                    params.and_then(|p| commute_zone::search(backend, routes, &p)),
+                );
+            } else {
+                respond_result(
+                    request,
+                    params.and_then(|p| route_detail::detail(backend, routes.has_transit_key, &p)),
+                );
+            }
+        }
+        _ if *request.method() != Method::Get => {
+            respond_json(request, 405, &json!({ "error": "Method not allowed" }));
+        }
+        "/zone_map.js" => serve_static(
+            request,
+            "web/zone_map.js",
+            include_bytes!("../web/zone_map.js"),
+            "application/javascript; charset=utf-8",
+        ),
         "/" | "/index.html" => serve_static(
             request,
             "web/index.html",
@@ -224,6 +250,12 @@ fn respond_json<T: serde::Serialize>(request: Request, status: u16, payload: &T)
     let body = serde_json::to_vec(payload)
         .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
     let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if matches!(
+        request.url().split('?').next(),
+        Some("/api/commute-zone" | "/api/route-detail")
+    ) {
+        resp.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    }
     if let Ok(header) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
         resp.add_header(header);
     }

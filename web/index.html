@@ -16,6 +16,7 @@
     <div class="view-tabs" role="tablist" aria-label="조회 방식">
       <button type="button" role="tab" id="commute-tab" aria-controls="commute-panel" aria-selected="true">2027 티오 · 통근 조회</button>
       <button type="button" role="tab" id="competition-tab" aria-controls="competition-panel" aria-selected="false" tabindex="-1">복무지 경쟁률 · 스택 분석</button>
+      <button type="button" role="tab" id="zone-tab" aria-controls="zone-panel" aria-selected="false" tabindex="-1">N분 통근권 · 지도</button>
     </div>
 
     <section class="card search-card" aria-label="기관 검색">
@@ -174,6 +175,37 @@
       </section>
     </section>
 
+    <section id="zone-panel" role="tabpanel" aria-labelledby="zone-tab" hidden>
+      <div class="card zone-card">
+        <h2>2027년 통근권 찾기</h2>
+        <div class="zone-actions">
+          <button class="secondary-action" type="button" id="zone-add">+ 구 추가</button>
+          <button class="secondary-action" type="button" id="zone-neighbors">인접·같은 권역 추천</button>
+          <span class="hint">위에서 시·군·구를 선택해 최대 6곳까지 추가하세요.</span>
+        </div>
+        <div id="zone-chips" class="zone-actions" aria-label="선택한 시·군·구"></div>
+        <div class="zone-fields">
+          <label class="field">교통수단<select id="zone-mode"><option value="transit">대중교통</option><option value="car">자동차</option></select></label>
+          <label class="field">최대 소요시간<select id="zone-minutes"><option value="30">30분</option><option value="45" selected>45분</option><option value="60">60분</option><option value="90">90분</option></select></label>
+          <label class="field">희망 월<select id="zone-month"><option value="">전체</option></select></label>
+          <label class="field">부대 구분<select id="zone-budae"><option value="all">전체</option><option value="nonsan">육군훈련소</option><option value="other">기타</option><option value="none">미기재</option></select></label>
+          <label class="field">복무분야<input id="zone-field" placeholder="예: 일반행정" form="search-form" /></label>
+          <button class="primary-action" id="zone-submit" form="search-form" type="submit">통근권 조회</button>
+        </div>
+      </div>
+      <p id="zone-status" role="status" aria-live="polite"></p>
+      <section class="card zone-card" aria-labelledby="zone-map-title">
+        <h2 id="zone-map-title">통근권 지도</h2>
+        <ul class="zone-legend" aria-label="지도 범례"><li><i class="legend-origin" aria-hidden="true"></i>출발지</li><li><i class="legend-site" aria-hidden="true"></i>확정 근무지</li><li><i class="legend-hq" aria-hidden="true"></i>본청 주소 기준 · 실배치지 미정</li></ul>
+        <div id="zone-map"></div>
+      </section>
+      <div id="zone-results"></div>
+    </section>
+
+    <dialog id="route-detail-dialog" aria-labelledby="route-detail-title">
+      <div class="history-heading"><h2 id="route-detail-title">경로·지도 상세</h2><form method="dialog"><button class="secondary-action" autofocus>닫기</button></form></div>
+      <div id="route-detail-content" aria-live="polite"></div>
+    </dialog>
     <dialog id="institution-history" aria-labelledby="history-title">
       <div class="history-heading">
         <h2 id="history-title"></h2>
@@ -189,5 +221,6 @@
 
   <script src="/competition.js"></script>
   <script src="/app.js"></script>
+  <script src="/zone_map.js"></script>
 </body>
 </html>
