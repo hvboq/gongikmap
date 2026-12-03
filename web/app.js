@@ -1,0 +1,571 @@
+(function () {
+  "use strict";
+
+  var form = document.getElementById("search-form");
+  var addressInput = document.getElementById("address-input");
+  var regionSelect = document.getElementById("region-select");
+  var sigunguSelect = document.getElementById("sigungu-select");
+  var limitSelect = document.getElementById("limit-select");
+  var searchBtn = document.getElementById("search-btn");
+  var allSigungus = [];
+  var only2027Input = document.getElementById("only-2027-input");
+  var filterCheckboxes = Array.prototype.slice.call(
+    form.querySelectorAll('input[name="filter"]')
+  );
+  var filterResetBtn = document.getElementById("filter-reset-btn");
+
+  var errorBanner = document.getElementById("error-banner");
+  var odsayBanner = document.getElementById("odsay-banner");
+  var summarySection = document.getElementById("summary-section");
+  var summaryOrigin = document.getElementById("summary-origin");
+  var summaryStats = document.getElementById("summary-stats");
+  var loadingSection = document.getElementById("loading-section");
+  var resultsSection = document.getElementById("results-section");
+  var resultsBody = document.getElementById("results-body");
+  var emptyState = document.getElementById("empty-state");
+
+  function getSelectedFilters() {
+    return filterCheckboxes
+      .filter(function (cb) {
+        return cb.checked;
+      })
+      .map(function (cb) {
+        return cb.value;
+      });
+  }
+
+  function syncFilterUI() {
+    if (only2027Input) {
+      var chip2027 = only2027Input.closest(".filter-chip");
+      if (chip2027) {
+        chip2027.classList.toggle("is-checked", only2027Input.checked);
+      }
+    }
+    var anyChecked = false;
+    filterCheckboxes.forEach(function (cb) {
+      if (cb.checked) {
+        anyChecked = true;
+      }
+      var chip = cb.closest(".filter-chip");
+      if (chip) {
+        chip.classList.toggle("is-checked", cb.checked);
+      }
+    });
+    if (filterResetBtn) {
+      filterResetBtn.classList.toggle("hidden", !anyChecked);
+    }
+  }
+
+  if (only2027Input) {
+    only2027Input.addEventListener("change", syncFilterUI);
+  }
+
+  filterCheckboxes.forEach(function (cb) {
+    cb.addEventListener("change", syncFilterUI);
+  });
+
+  if (filterResetBtn) {
+    filterResetBtn.addEventListener("click", function () {
+      filterCheckboxes.forEach(function (cb) {
+        cb.checked = false;
+      });
+      syncFilterUI();
+    });
+  }
+
+  function showError(message) {
+    errorBanner.textContent = message;
+    errorBanner.classList.remove("hidden");
+  }
+
+  function clearError() {
+    errorBanner.textContent = "";
+    errorBanner.classList.add("hidden");
+  }
+
+  function setLoading(isLoading) {
+    searchBtn.disabled = isLoading || sigunguSelect.disabled;
+    searchBtn.textContent = isLoading ? "검색 중..." : "검색";
+    if (isLoading) {
+      loadingSection.classList.remove("hidden");
+    } else {
+      loadingSection.classList.add("hidden");
+    }
+  }
+
+  function formatDistance(meters) {
+    if (typeof meters !== "number" || !isFinite(meters)) {
+      return "-";
+    }
+    if (meters < 1000) {
+      return Math.round(meters) + " m";
+    }
+    return (meters / 1000).toFixed(2) + " km";
+  }
+
+  function formatMinutes(minutes) {
+    if (typeof minutes !== "number" || !isFinite(minutes)) {
+      return "-";
+    }
+    var rounded = Math.round(minutes);
+    if (rounded < 60) {
+      return rounded + "분";
+    }
+    var h = Math.floor(rounded / 60);
+    var m = rounded % 60;
+    return m > 0 ? h + "시간 " + m + "분" : h + "시간";
+  }
+
+  function formatWon(fare) {
+    if (typeof fare !== "number" || !isFinite(fare) || fare <= 0) {
+      return "";
+    }
+    return fare.toLocaleString("ko-KR") + "원";
+  }
+
+  function makeCell(label, className) {
+    var td = document.createElement("td");
+    td.setAttribute("data-label", label);
+    if (className) {
+      td.className = className;
+    }
+    return td;
+  }
+
+  function renderQuota2027Cell(item) {
+    var td = makeCell("2027 티오", "num");
+    if (typeof item.quota2027 === "number" && item.quota2027 > 0) {
+      var badge = document.createElement("span");
+      badge.className = "quota-badge";
+      badge.textContent = item.quota2027 + "명";
+      td.appendChild(badge);
+
+      if (Array.isArray(item.slots2027) && item.slots2027.length > 0) {
+        var shortLabels = item.slots2027.map(function (s) {
+          return (
+            String(s.startDate || "").replace(/^2027-/, "") +
+            "(" +
+            s.vacancy +
+            ")"
+          );
+        });
+        var text = shortLabels.slice(0, 2).join(" · ");
+        if (shortLabels.length > 2) {
+          text += " 외 " + (shortLabels.length - 2) + "회";
+        }
+        var sub = document.createElement("span");
+        sub.className = "sub-detail";
+        sub.textContent = text;
+        td.appendChild(sub);
+
+        td.title = item.slots2027
+          .map(function (s) {
+            return (
+              s.startDate +
+              " " +
+              s.vacancy +
+              "명" +
+              (s.budae ? " (" + s.budae + ")" : "")
+            );
+          })
+          .join("\n");
+      }
+    } else {
+      var none = document.createElement("span");
+      none.className = "muted";
+      none.textContent = "없음";
+      td.appendChild(none);
+    }
+    return td;
+  }
+
+  function renderCarCell(item) {
+    var td = makeCell("자동차", "num");
+    if (item.car && typeof item.car.minutes === "number") {
+      var main = document.createElement("span");
+      main.textContent = formatMinutes(item.car.minutes);
+      td.appendChild(main);
+
+      if (typeof item.car.km === "number") {
+        var sub = document.createElement("span");
+        sub.className = "sub-detail";
+        sub.textContent = item.car.km.toFixed(1) + " km";
+        td.appendChild(sub);
+      }
+    } else {
+      var na = document.createElement("span");
+      na.className = "muted";
+      na.textContent = "조회 불가";
+      if (item.carReason) {
+        na.title = item.carReason;
+      }
+      td.appendChild(na);
+    }
+    return td;
+  }
+
+  function renderTransitCell(item, globalTransitReason) {
+    var td = makeCell("대중교통", "num");
+    var reason = item.transitReason || globalTransitReason;
+
+    if (item.transit && typeof item.transit.minutes === "number") {
+      var main = document.createElement("span");
+      main.textContent = formatMinutes(item.transit.minutes);
+      td.appendChild(main);
+
+      var parts = [];
+      var fareText = formatWon(item.transit.fare);
+      if (fareText) {
+        parts.push(fareText);
+      }
+      if (typeof item.transit.transfers === "number") {
+        parts.push("환승 " + item.transit.transfers + "회");
+      }
+      if (typeof item.transit.walkM === "number" && item.transit.walkM > 0) {
+        parts.push("도보 " + item.transit.walkM + "m");
+      }
+      if (parts.length > 0) {
+        var sub = document.createElement("span");
+        sub.className = "sub-detail";
+        sub.textContent = parts.join(" · ");
+        td.appendChild(sub);
+      }
+    } else if (reason === "transit_key_missing" || reason === "odsay_key_missing") {
+      var pill = document.createElement("span");
+      pill.className = "key-pill";
+      pill.textContent = "키 필요";
+      td.appendChild(pill);
+    } else {
+      var na = document.createElement("span");
+      na.className = "muted";
+      na.textContent = "조회 불가";
+      if (reason) {
+        na.title = reason;
+      }
+      td.appendChild(na);
+    }
+    return td;
+  }
+
+  function renderResults(data) {
+    resultsBody.innerHTML = "";
+
+    var items = Array.isArray(data.items) ? data.items : [];
+    var missingKey =
+      data.transitReason === "transit_key_missing" ||
+      data.transitReason === "odsay_key_missing" ||
+      items.some(function (it) {
+        return (
+          it.transitReason === "transit_key_missing" ||
+          it.transitReason === "odsay_key_missing"
+        );
+      });
+
+    if (missingKey) {
+      odsayBanner.classList.remove("hidden");
+    } else {
+      odsayBanner.classList.add("hidden");
+    }
+
+    if (data.origin && data.origin.address) {
+      summaryOrigin.textContent = "기준 주소: " + data.origin.address;
+    } else {
+      summaryOrigin.textContent = "";
+    }
+
+    var prefix = data.only2027 !== false ? "2027 티오 기관 " : "전체 ";
+    var statParts;
+    if (typeof data.filteredOut === "number" && data.filteredOut > 0) {
+      var matched = Math.max(0, (data.total || 0) - data.filteredOut);
+      statParts = [
+        prefix +
+          (data.total || 0) +
+          "개 중 조건 부합 " +
+          matched +
+          "개 (제한 제외 " +
+          data.filteredOut +
+          "개) · 상위 " +
+          items.length +
+          "개 표시",
+      ];
+    } else {
+      statParts = [
+        prefix + (data.total || 0) + "개 중 상위 " + items.length + "개 표시",
+      ];
+    }
+    if (typeof data.skipped === "number" && data.skipped > 0) {
+      statParts.push("좌표 미확인 제외 " + data.skipped + "개");
+    }
+    if (data.cached) {
+      statParts.push(
+        "캐시 적중(좌표 " +
+          (data.cached.geocodeHits || 0) +
+          ", 경로 " +
+          (data.cached.routeHits || 0) +
+          ")"
+      );
+    }
+    summaryStats.textContent = statParts.join(" · ");
+    summarySection.classList.remove("hidden");
+
+    if (items.length === 0) {
+      emptyState.classList.remove("hidden");
+    } else {
+      emptyState.classList.add("hidden");
+    }
+
+    items.forEach(function (item) {
+      var tr = document.createElement("tr");
+
+      // 기관명
+      var nameTd = makeCell("기관명");
+      var nameWrap = document.createElement("div");
+      var nameEl = document.createElement("span");
+      nameEl.className = "inst-name";
+      nameEl.textContent = item.name || "-";
+      nameWrap.appendChild(nameEl);
+
+      if (Array.isArray(item.restrictions)) {
+        var restrictEl = document.createElement("span");
+        if (item.restrictions.length > 0) {
+          restrictEl.className = "inst-meta restrict-meta";
+          restrictEl.textContent = "제한: " + item.restrictions.join(" · ");
+        } else {
+          restrictEl.className = "inst-meta restrict-ok";
+          restrictEl.textContent = "선발제한 없음";
+        }
+        nameWrap.appendChild(restrictEl);
+      }
+
+      var metaBits = [];
+      if (typeof item.averageStack3y === "number") {
+        metaBits.push("3년 평균 스택 " + item.averageStack3y);
+      }
+      if (typeof item.quotaMain3y === "number") {
+        metaBits.push("본인선택 " + item.quotaMain3y + "명");
+      }
+      if (metaBits.length > 0) {
+        var metaEl = document.createElement("span");
+        metaEl.className = "inst-meta";
+        metaEl.textContent = metaBits.join(" · ");
+        nameWrap.appendChild(metaEl);
+      }
+      nameTd.appendChild(nameWrap);
+      tr.appendChild(nameTd);
+
+      // 유형
+      var typeTd = makeCell("유형");
+      var typePill = document.createElement("span");
+      typePill.className = "type-pill";
+      typePill.textContent = item.type || "-";
+      typeTd.appendChild(typePill);
+      tr.appendChild(typeTd);
+
+      // 주소
+      var addrTd = makeCell("주소");
+      addrTd.textContent = item.address || "-";
+      tr.appendChild(addrTd);
+
+      // 전화
+      var phoneTd = makeCell("전화");
+      if (item.phone) {
+        var link = document.createElement("a");
+        link.className = "phone-link";
+        link.href = "tel:" + item.phone.replace(/[^0-9+*#-]/g, "");
+        link.textContent = item.phone;
+        phoneTd.appendChild(link);
+      } else {
+        var noPhone = document.createElement("span");
+        noPhone.className = "muted";
+        noPhone.textContent = "-";
+        phoneTd.appendChild(noPhone);
+      }
+      tr.appendChild(phoneTd);
+
+      // 2027 티오
+      tr.appendChild(renderQuota2027Cell(item));
+
+      // 직선거리
+      var distTd = makeCell("직선거리", "num");
+      distTd.textContent = formatDistance(item.distanceM);
+      tr.appendChild(distTd);
+
+      // 자동차
+      tr.appendChild(renderCarCell(item));
+
+      // 대중교통
+      tr.appendChild(renderTransitCell(item, data.transitReason));
+
+      resultsBody.appendChild(tr);
+    });
+
+    resultsSection.classList.remove("hidden");
+  }
+
+  function populateSigungusForRegion(region, preferredCode) {
+    var filtered = allSigungus.filter(function (item) {
+      return item.region === region;
+    });
+    sigunguSelect.innerHTML = "";
+    if (filtered.length === 0) {
+      sigunguSelect.innerHTML = '<option value="">선택 가능 지역 없음</option>';
+      sigunguSelect.disabled = true;
+      searchBtn.disabled = true;
+      return;
+    }
+
+    var preferredMatched = false;
+    filtered.forEach(function (item) {
+      var opt = document.createElement("option");
+      opt.value = String(item.code);
+      opt.textContent = item.subName || item.name;
+      if (preferredCode && String(item.code) === String(preferredCode)) {
+        opt.selected = true;
+        preferredMatched = true;
+      }
+      sigunguSelect.appendChild(opt);
+    });
+    if (!preferredMatched && sigunguSelect.options.length > 0) {
+      sigunguSelect.options[0].selected = true;
+    }
+    sigunguSelect.disabled = false;
+    searchBtn.disabled = false;
+  }
+
+  if (regionSelect) {
+    regionSelect.addEventListener("change", function () {
+      populateSigungusForRegion(regionSelect.value, "");
+    });
+  }
+
+  function loadSigungus() {
+    fetch("/api/sigungus")
+      .then(function (resp) {
+        return resp.json().then(function (body) {
+          return { ok: resp.ok, body: body };
+        });
+      })
+      .then(function (res) {
+        if (!res.ok || !res.body || !Array.isArray(res.body.items)) {
+          throw new Error(
+            (res.body && res.body.error) || "지역 목록을 불러오지 못했습니다."
+          );
+        }
+        allSigungus = res.body.items.map(function (item) {
+          var region = item.region;
+          var subName = item.subName;
+          if (!region && item.name) {
+            var parts = item.name.trim().split(/\s+/);
+            region = parts[0] || "";
+            subName = parts.slice(1).join(" ") || item.name;
+          }
+          return {
+            code: item.code,
+            name: item.name,
+            region: region || "",
+            subName: subName || item.name,
+          };
+        });
+
+        var regions =
+          Array.isArray(res.body.regions) && res.body.regions.length > 0
+            ? res.body.regions.slice()
+            : [];
+        if (regions.length === 0) {
+          allSigungus.forEach(function (item) {
+            if (item.region && regions.indexOf(item.region) === -1) {
+              regions.push(item.region);
+            }
+          });
+        }
+
+        if (regionSelect) {
+          regionSelect.innerHTML = "";
+          regions.forEach(function (region) {
+            var opt = document.createElement("option");
+            opt.value = region;
+            opt.textContent = region;
+            regionSelect.appendChild(opt);
+          });
+          var defaultRegion =
+            regions.indexOf("서울특별시") !== -1
+              ? "서울특별시"
+              : regions[0] || "";
+          regionSelect.value = defaultRegion;
+          regionSelect.disabled = regions.length === 0;
+          populateSigungusForRegion(
+            defaultRegion,
+            defaultRegion === "서울특별시" ? "11680" : ""
+          );
+        }
+      })
+      .catch(function (err) {
+        if (regionSelect) {
+          regionSelect.innerHTML = '<option value="">불러오기 실패</option>';
+        }
+        sigunguSelect.innerHTML = '<option value="">불러오기 실패</option>';
+        showError(err.message || "지역 목록을 불러오지 못했습니다.");
+      });
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    clearError();
+
+    var address = addressInput.value.trim();
+    var sigungu = sigunguSelect.value;
+    var limit = limitSelect.value;
+
+    if (!address) {
+      showError("내 주소를 입력해 주세요.");
+      addressInput.focus();
+      return;
+    }
+    if (!sigungu) {
+      showError("시·군·구를 선택해 주세요.");
+      sigunguSelect.focus();
+      return;
+    }
+
+    setLoading(true);
+    var url =
+      "/api/search?address=" +
+      encodeURIComponent(address) +
+      "&sigungu=" +
+      encodeURIComponent(sigungu) +
+      "&limit=" +
+      encodeURIComponent(limit) +
+      "&only2027=" +
+      (only2027Input && !only2027Input.checked ? "false" : "true");
+
+    var selectedFilters = getSelectedFilters();
+    if (selectedFilters.length > 0) {
+      url += "&filters=" + encodeURIComponent(selectedFilters.join(","));
+    }
+
+    fetch(url)
+      .then(function (resp) {
+        return resp.json().then(function (body) {
+          return { ok: resp.ok, status: resp.status, body: body };
+        });
+      })
+      .then(function (res) {
+        if (!res.ok) {
+          throw new Error(
+            (res.body && res.body.error) ||
+              "검색 요청에 실패했습니다 (HTTP " + res.status + ")."
+          );
+        }
+        renderResults(res.body);
+      })
+      .catch(function (err) {
+        showError(err.message || "검색 중 오류가 발생했습니다.");
+      })
+      .finally(function () {
+        setLoading(false);
+      });
+  });
+
+  syncFilterUI();
+  loadSigungus();
+})();

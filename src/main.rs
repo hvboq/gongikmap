@@ -1,0 +1,187 @@
+mod service;
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use serde_json::json;
+use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
+
+use service::{percent_decode, Backend, KakaoKey, ProfileFilter, SearchError};
+
+fn main() {
+    let host = std::env::var("HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port = std::env::var("PORT").unwrap_or_else(|_| "8770".to_string());
+    let bind_addr = format!("{host}:{port}");
+
+    let kakao_key = KakaoKey::load();
+    let mut backend = Backend::new(kakao_key);
+
+    let server = Server::http(&bind_addr).unwrap_or_else(|e| {
+        eprintln!("failed to bind {bind_addr}: {e}");
+        std::process::exit(1);
+    });
+    eprintln!("gongikmap listening on http://{bind_addr}");
+
+    for request in server.incoming_requests() {
+        handle_request(request, &mut backend);
+    }
+}
+
+fn handle_request(request: Request, backend: &mut Backend) {
+    if *request.method() != Method::Get {
+        respond_json(request, 405, &json!({ "error": "Method not allowed" }));
+        return;
+    }
+
+    let raw_url = request.url().to_string();
+    let (path, query_str) = match raw_url.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (raw_url.as_str(), ""),
+    };
+
+    match path {
+        "/" | "/index.html" => serve_static(request, "web/index.html", "text/html; charset=utf-8"),
+        "/app.js" => serve_static(
+            request,
+            "web/app.js",
+            "application/javascript; charset=utf-8",
+        ),
+        "/style.css" => serve_static(request, "web/style.css", "text/css; charset=utf-8"),
+        "/api/sigungus" => match backend.fetch_sigungus() {
+            Ok(resp) => respond_json(request, 200, &resp),
+            Err(e) => respond_json(
+                request,
+                502,
+                &json!({ "error": format!("자치구 목록 조회 실패: {e}") }),
+            ),
+        },
+        "/api/search" => {
+            let params = parse_query(query_str);
+            let address = params
+                .get("address")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty());
+            let Some(address) = address else {
+                respond_json(
+                    request,
+                    400,
+                    &json!({ "error": "address 파라미터가 필요합니다." }),
+                );
+                return;
+            };
+
+            let sigungu = params
+                .get("sigungu")
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let Some(sigungu_code) = sigungu else {
+                respond_json(
+                    request,
+                    400,
+                    &json!({ "error": "유효한 sigungu 코드가 필요합니다." }),
+                );
+                return;
+            };
+
+            let limit = match params.get("limit").map(|s| s.trim()) {
+                None | Some("") => 10usize,
+                Some("10") => 10usize,
+                Some("20") => 20usize,
+                Some("30") => 30usize,
+                _ => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": "limit는 10, 20, 30 중 하나여야 합니다." }),
+                    );
+                    return;
+                }
+            };
+
+            let filters = match ProfileFilter::parse_csv(
+                params.get("filters").map(String::as_str).unwrap_or(""),
+            ) {
+                Ok(f) => f,
+                Err(msg) => {
+                    respond_json(request, 400, &json!({ "error": msg }));
+                    return;
+                }
+            };
+
+            let only_2027 = match params.get("only2027").map(|s| s.trim()) {
+                None | Some("") | Some("true") | Some("1") => true,
+                Some("false") | Some("0") => false,
+                _ => {
+                    respond_json(
+                        request,
+                        400,
+                        &json!({ "error": "only2027은 true 또는 false여야 합니다." }),
+                    );
+                    return;
+                }
+            };
+
+            match backend.search(address, sigungu_code, limit, &filters, only_2027) {
+                Ok(resp) => respond_json(request, 200, &resp),
+                Err(SearchError::BadRequest(msg)) => {
+                    respond_json(request, 400, &json!({ "error": msg }))
+                }
+                Err(SearchError::Upstream(msg)) => {
+                    respond_json(request, 502, &json!({ "error": msg }))
+                }
+            }
+        }
+        _ => respond_json(request, 404, &json!({ "error": "Not found" })),
+    }
+}
+
+fn parse_query(query: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = match pair.split_once('=') {
+            Some((k, v)) => (percent_decode(k), percent_decode(v)),
+            None => (percent_decode(pair), String::new()),
+        };
+        if !k.is_empty() {
+            if k == "filters" {
+                map.entry(k)
+                    .and_modify(|existing: &mut String| {
+                        if !existing.is_empty() && !v.is_empty() {
+                            existing.push(',');
+                        }
+                        existing.push_str(&v);
+                    })
+                    .or_insert(v);
+            } else {
+                map.insert(k, v);
+            }
+        }
+    }
+    map
+}
+
+fn serve_static(request: Request, file_path: &str, content_type: &str) {
+    match fs::read(Path::new(file_path)) {
+        Ok(bytes) => {
+            let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
+            if let Ok(header) = Header::from_bytes("Content-Type", content_type) {
+                resp.add_header(header);
+            }
+            let _ = request.respond(resp);
+        }
+        Err(_) => respond_json(request, 404, &json!({ "error": "Static file not found" })),
+    }
+}
+
+fn respond_json<T: serde::Serialize>(request: Request, status: u16, payload: &T) {
+    let body = serde_json::to_vec(payload)
+        .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
+    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if let Ok(header) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp.add_header(header);
+    }
+    let _ = request.respond(resp);
+}

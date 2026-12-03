@@ -1,0 +1,1661 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+const GONGIKMOA_OFFICES_URL: &str = "https://apiv2.gongikmoa.com/gov/offices";
+const GONGIKMOA_SIGUNGUS_URL: &str = "https://apiv2.gongikmoa.com/gov/sigungus";
+const GONGIKMOA_INSTITUTIONS_URL: &str = "https://apiv2.gongikmoa.com/gov/institutions";
+const GONGIKMOA_NEXT_MOB_URL: &str = "https://apiv2.gongikmoa.com/gov/next-mob";
+const KAKAO_ADDRESS_URL: &str = "https://dapi.kakao.com/v2/local/search/address.json";
+const FALLBACK_GEOCODE_URL: &str = "https://k-skill-proxy.nomadamas.org/v1/kakao-local/geocode";
+const CAR_DIRECTIONS_URL: &str = "https://k-skill-proxy.nomadamas.org/v1/kakao-mobility/directions";
+const KAKAO_TRANSIT_URL: &str = "https://dapi.kakao.com/v2/routing/publictraffic";
+
+const INSTITUTION_PAGE_SIZE: u32 = 30;
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const RETRY_BACKOFF: Duration = Duration::from_millis(150);
+
+pub const TRANSIT_REASON_KEY_MISSING: &str = "transit_key_missing";
+pub const TRANSIT_REASON_NO_ROUTE: &str = "no_route";
+pub const TRANSIT_REASON_UPSTREAM_ERROR: &str = "upstream_error";
+
+#[derive(Clone, Default)]
+pub struct KakaoKey(Option<String>);
+
+impl fmt::Debug for KakaoKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KakaoKey")
+            .field("present", &self.0.is_some())
+            .finish()
+    }
+}
+
+impl KakaoKey {
+    pub fn load() -> Self {
+        let mut paths = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            paths.push(PathBuf::from(home).join(".config/gongikmap/secrets.env"));
+        }
+        Self::load_from(|k| std::env::var(k).ok(), &paths)
+    }
+
+    pub fn load_from<F>(env_get: F, secret_paths: &[PathBuf]) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        if let Some(val) = env_get("KAKAO_REST_KEY") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Self(Some(trimmed.to_string()));
+            }
+        }
+        for path in secret_paths {
+            if let Ok(contents) = fs::read_to_string(path) {
+                if let Some(val) = parse_secrets_env(&contents).remove("KAKAO_REST_KEY") {
+                    return Self(Some(val));
+                }
+            }
+        }
+        Self(None)
+    }
+
+    #[cfg(test)]
+    pub fn from_option(key: Option<String>) -> Self {
+        Self(key.and_then(|k| {
+            let trimmed = k.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }))
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        self.0.as_deref()
+    }
+}
+
+pub fn parse_secrets_env(contents: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for raw_line in contents.lines() {
+        let mut line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("export ") {
+            line = rest.trim();
+        }
+        let Some((raw_k, raw_v)) = line.split_once('=') else {
+            continue;
+        };
+        let key = raw_k.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            continue;
+        }
+        let mut val = raw_v.trim();
+        if val.len() >= 2
+            && ((val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\'')))
+        {
+            val = val[1..val.len() - 1].trim();
+        }
+        if !val.is_empty() {
+            map.insert(key.to_string(), val.to_string());
+        }
+    }
+    map
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SigunguItem {
+    pub code: u32,
+    pub name: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub sub_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SigungusResponse {
+    pub regions: Vec<String>,
+    pub items: Vec<SigunguItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GongikmoaOfficesPage {
+    #[serde(default)]
+    items: Vec<RawOfficeItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawOfficeItem {
+    code: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct GeocodedPoint {
+    pub x: f64,
+    pub y: f64,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CarRoute {
+    pub minutes: f64,
+    pub km: f64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct TransitRoute {
+    pub minutes: f64,
+    pub fare: i64,
+    pub transfers: i64,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProfileFilter {
+    Mental,
+    Spine,
+    Criminal,
+    Asthma,
+    Atopy,
+    Seizure,
+    Tattoo,
+    NoWelfare,
+}
+
+impl ProfileFilter {
+    pub fn parse_csv(raw: &str) -> Result<Vec<Self>, String> {
+        let mut out = Vec::new();
+        for part in raw.split(',') {
+            let token = part.trim();
+            if token.is_empty() {
+                continue;
+            }
+            let parsed = match token {
+                "mental" => Self::Mental,
+                "spine" => Self::Spine,
+                "criminal" => Self::Criminal,
+                "asthma" => Self::Asthma,
+                "atopy" => Self::Atopy,
+                "seizure" => Self::Seizure,
+                "tattoo" => Self::Tattoo,
+                "no_welfare" => Self::NoWelfare,
+                _ => return Err(format!("유효하지 않은 filters 값입니다: {token}")),
+            };
+            if !out.contains(&parsed) {
+                out.push(parsed);
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MobSlot2027 {
+    pub start_date: String,
+    pub vacancy: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub budae: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchItem {
+    pub name: String,
+    pub r#type: String,
+    pub address: String,
+    pub phone: Option<String>,
+    pub distance_m: i64,
+    pub car: Option<CarRoute>,
+    pub transit: Option<TransitRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transit_reason: Option<String>,
+    pub restrictions: Vec<String>,
+    pub quota_2027: u32,
+    pub slots_2027: Vec<MobSlot2027>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchResponse {
+    pub origin: GeocodedPoint,
+    pub items: Vec<SearchItem>,
+    pub skipped: usize,
+    pub filtered_out: usize,
+    pub total: usize,
+    pub only_2027: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GongikmoaSigungusPage {
+    #[serde(default)]
+    total_pages: u32,
+    #[serde(default)]
+    items: Vec<SigunguItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GongikmoaInstitutionsPage {
+    #[serde(default)]
+    total_pages: u32,
+    #[serde(default)]
+    items: Vec<RawInstitution>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct RawRestrictDisease {
+    pub id: u32,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawInstitution {
+    #[serde(default)]
+    pub institution_code: u64,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default, rename = "type")]
+    pub inst_type: String,
+    #[serde(default)]
+    pub main_institution_name: Option<String>,
+    #[serde(default)]
+    pub address: Option<String>,
+    #[serde(default)]
+    pub phone_number: Option<String>,
+    #[serde(default)]
+    pub restrict_diseases_text: Option<String>,
+    #[serde(default)]
+    pub sexual_offense_restricted_yn: Option<String>,
+    #[serde(default)]
+    pub restrict_diseases: Vec<RawRestrictDisease>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RawNextMobSlot {
+    #[serde(default)]
+    pub start_date: String,
+    #[serde(default)]
+    pub vacancy: u32,
+    #[serde(default)]
+    pub budae: Option<String>,
+    #[serde(default)]
+    pub institution: Option<RawInstitution>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KakaoAddressResponse {
+    #[serde(default)]
+    documents: Vec<KakaoAddressDoc>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KakaoAddressDoc {
+    x: String,
+    y: String,
+    address_name: Option<String>,
+    address: Option<KakaoAddressDetail>,
+    road_address: Option<KakaoAddressDetail>,
+}
+
+#[derive(Debug, Deserialize)]
+struct KakaoAddressDetail {
+    address_name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CarDirectionsResponse {
+    #[serde(default)]
+    routes: Vec<CarDirectionsRoute>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CarDirectionsRoute {
+    #[serde(default)]
+    result_code: Option<i64>,
+    summary: Option<CarDirectionsSummary>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CarDirectionsSummary {
+    distance: f64,
+    duration: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicTrafficResponse {
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    routes: Vec<PublicTrafficRoute>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicTrafficRoute {
+    properties: Option<PublicTrafficProps>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PublicTrafficProps {
+    #[serde(rename = "type", default)]
+    route_type: String,
+    total_time: Option<f64>,
+    #[serde(default)]
+    transfers: i64,
+    fare: Option<PublicTrafficFare>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PublicTrafficFare {
+    value: Option<i64>,
+    min: Option<i64>,
+}
+
+pub struct Backend {
+    agent: ureq::Agent,
+    kakao_key: KakaoKey,
+    geocode_memo: HashMap<String, Option<GeocodedPoint>>,
+    sigungus_memo: Option<SigungusResponse>,
+}
+
+fn get_text_with_retry_agent(
+    agent: &ureq::Agent,
+    url: &str,
+    kakao_key: Option<&str>,
+) -> Result<String, String> {
+    let mut last_err = String::new();
+    for attempt in 0..2 {
+        let mut req = agent.get(url);
+        if let Some(key) = kakao_key {
+            req = req.header("Authorization", &format!("KakaoAK {key}"));
+        }
+        match req.call() {
+            Ok(resp) => match resp.into_body().read_to_string() {
+                Ok(body) => return Ok(body),
+                Err(e) => last_err = format!("body read error: {e}"),
+            },
+            Err(e) => last_err = format!("http error: {e}"),
+        }
+        if attempt == 0 {
+            thread::sleep(RETRY_BACKOFF);
+        }
+    }
+    Err(last_err)
+}
+
+fn fetch_sigungus_for_office(
+    agent: &ureq::Agent,
+    office_code: &str,
+) -> Result<Vec<SigunguItem>, String> {
+    let first_url = format!("{GONGIKMOA_SIGUNGUS_URL}?officeCode={office_code}&pageNo=1");
+    let body = get_text_with_retry_agent(agent, &first_url, None)?;
+    let first: GongikmoaSigungusPage = serde_json::from_str(&body)
+        .map_err(|e| format!("sigungus office {office_code} parse error: {e}"))?;
+    let total_pages = first.total_pages.max(1);
+    let mut items = first.items;
+
+    for page in 2..=total_pages {
+        let url = format!("{GONGIKMOA_SIGUNGUS_URL}?officeCode={office_code}&pageNo={page}");
+        let page_body = get_text_with_retry_agent(agent, &url, None)?;
+        let parsed: GongikmoaSigungusPage = serde_json::from_str(&page_body).map_err(|e| {
+            format!("sigungus office {office_code} page {page} parse error: {e}")
+        })?;
+        items.extend(parsed.items);
+    }
+
+    Ok(items)
+}
+
+pub fn split_region_and_sigungu(full_name: &str) -> (String, String) {
+    let trimmed = full_name.trim();
+    match trimmed.split_once(char::is_whitespace) {
+        Some((region, rest)) => {
+            let sub = rest.trim();
+            if sub.is_empty() {
+                (region.to_string(), region.to_string())
+            } else {
+                (region.to_string(), sub.to_string())
+            }
+        }
+        None => (trimmed.to_string(), trimmed.to_string()),
+    }
+}
+
+fn region_sort_rank(region: &str) -> usize {
+    match region {
+        "서울특별시" => 0,
+        "경기도" => 1,
+        "인천광역시" => 2,
+        "부산광역시" => 3,
+        "대구광역시" => 4,
+        "대전광역시" => 5,
+        "울산광역시" => 6,
+        "세종특별자치시" => 7,
+        "광주광역시" => 8,
+        "전남광주통합특별시" => 9,
+        "강원특별자치도" => 10,
+        "충청북도" => 11,
+        "충청남도" => 12,
+        "전북특별자치도" => 13,
+        "전라남도" => 14,
+        "경상북도" => 15,
+        "경상남도" => 16,
+        "제주특별자치도" => 17,
+        _ => 99,
+    }
+}
+
+impl Backend {
+    pub fn new(kakao_key: KakaoKey) -> Self {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(UPSTREAM_TIMEOUT))
+            .build();
+        Self {
+            agent: config.into(),
+            kakao_key,
+            geocode_memo: HashMap::new(),
+            sigungus_memo: None,
+        }
+    }
+
+    fn get_text_with_retry(&self, url: &str, kakao_auth: bool) -> Result<String, String> {
+        let key = if kakao_auth {
+            self.kakao_key.as_str()
+        } else {
+            None
+        };
+        get_text_with_retry_agent(&self.agent, url, key)
+    }
+
+    pub fn fetch_sigungus(&mut self) -> Result<SigungusResponse, String> {
+        if let Some(cached) = &self.sigungus_memo {
+            return Ok(cached.clone());
+        }
+
+        let offices_body = self.get_text_with_retry(GONGIKMOA_OFFICES_URL, false)?;
+        let offices: GongikmoaOfficesPage = serde_json::from_str(&offices_body)
+            .map_err(|e| format!("offices parse error: {e}"))?;
+
+        let mut office_codes: Vec<String> = offices
+            .items
+            .into_iter()
+            .filter_map(|o| match o.code {
+                serde_json::Value::String(s) => {
+                    let t = s.trim().to_string();
+                    if t.is_empty() {
+                        None
+                    } else {
+                        Some(t)
+                    }
+                }
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .collect();
+        if office_codes.is_empty() {
+            office_codes.push("2".to_string());
+        }
+
+        let results: Vec<Result<Vec<SigunguItem>, String>> = thread::scope(|s| {
+            let handles: Vec<_> = office_codes
+                .iter()
+                .map(|office_code| {
+                    let agent = &self.agent;
+                    s.spawn(move || fetch_sigungus_for_office(agent, office_code))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err("sigungus fetch thread panicked".to_string()))
+                })
+                .collect()
+        });
+
+        let mut seen_codes = HashSet::new();
+        let mut items = Vec::new();
+        for res in results {
+            let office_items = res?;
+            for mut item in office_items {
+                if !seen_codes.insert(item.code) {
+                    continue;
+                }
+                let (region, sub_name) = split_region_and_sigungu(&item.name);
+                item.region = region;
+                item.sub_name = sub_name;
+                items.push(item);
+            }
+        }
+
+        items.sort_by(|a, b| {
+            region_sort_rank(&a.region)
+                .cmp(&region_sort_rank(&b.region))
+                .then_with(|| a.region.cmp(&b.region))
+                .then_with(|| a.sub_name.cmp(&b.sub_name))
+        });
+
+        let mut seen_regions = HashSet::new();
+        let mut regions = Vec::new();
+        for item in &items {
+            if !item.region.is_empty() && seen_regions.insert(item.region.clone()) {
+                regions.push(item.region.clone());
+            }
+        }
+
+        let resp = SigungusResponse { regions, items };
+        self.sigungus_memo = Some(resp.clone());
+        Ok(resp)
+    }
+
+    fn fetch_institutions(&self, sigungu_code: u32) -> Result<Vec<RawInstitution>, String> {
+        let first_url = format!(
+            "{GONGIKMOA_INSTITUTIONS_URL}?pageNo=1&pageSize={INSTITUTION_PAGE_SIZE}&sigunguCode={sigungu_code}&includes=restrict_diseases"
+        );
+        let body = self.get_text_with_retry(&first_url, false)?;
+        let first: GongikmoaInstitutionsPage =
+            serde_json::from_str(&body).map_err(|e| format!("institutions parse error: {e}"))?;
+        let total_pages = first.total_pages.max(1);
+        let mut items = first.items;
+
+        for page in 2..=total_pages {
+            let url = format!(
+                "{GONGIKMOA_INSTITUTIONS_URL}?pageNo={page}&pageSize={INSTITUTION_PAGE_SIZE}&sigunguCode={sigungu_code}&includes=restrict_diseases"
+            );
+            match self.get_text_with_retry(&url, false) {
+                Ok(page_body) => {
+                    match serde_json::from_str::<GongikmoaInstitutionsPage>(&page_body) {
+                        Ok(parsed) => items.extend(parsed.items),
+                        Err(e) => eprintln!("warn: institutions page {page} parse failed: {e}"),
+                    }
+                }
+                Err(e) => eprintln!("warn: institutions page {page} fetch failed: {e}"),
+            }
+        }
+
+        Ok(items)
+    }
+
+    fn fetch_next_mob(&self, sigungu_code: u32) -> Result<Vec<RawNextMobSlot>, String> {
+        let url = format!("{GONGIKMOA_NEXT_MOB_URL}?sigunguCode={sigungu_code}");
+        let body = self.get_text_with_retry(&url, false)?;
+        serde_json::from_str(&body).map_err(|e| format!("next-mob parse error: {e}"))
+    }
+
+    pub fn geocode(&mut self, query: &str) -> Result<Option<GeocodedPoint>, String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if let Some(cached) = self.geocode_memo.get(trimmed) {
+            return Ok(cached.clone());
+        }
+
+        let encoded = percent_encode(trimmed);
+        let (url, use_auth) = if self.kakao_key.as_str().is_some() {
+            (format!("{KAKAO_ADDRESS_URL}?query={encoded}"), true)
+        } else {
+            (format!("{FALLBACK_GEOCODE_URL}?q={encoded}"), false)
+        };
+
+        let body = self.get_text_with_retry(&url, use_auth)?;
+        let parsed = parse_kakao_address_response(&body, trimmed)?;
+        self.geocode_memo
+            .insert(trimmed.to_string(), parsed.clone());
+        Ok(parsed)
+    }
+
+    fn fetch_car(&self, ox: f64, oy: f64, dx: f64, dy: f64) -> Option<CarRoute> {
+        let url = format!("{CAR_DIRECTIONS_URL}?origin={ox},{oy}&destination={dx},{dy}");
+        let body = self.get_text_with_retry(&url, false).ok()?;
+        parse_car_response(&body).ok().flatten()
+    }
+
+    pub fn fetch_transit(
+        &self,
+        ox: f64,
+        oy: f64,
+        dx: f64,
+        dy: f64,
+    ) -> (Option<TransitRoute>, Option<String>) {
+        if self.kakao_key.as_str().is_none() {
+            return (None, Some(TRANSIT_REASON_KEY_MISSING.to_string()));
+        }
+        let url = format!("{KAKAO_TRANSIT_URL}?start_x={ox}&start_y={oy}&end_x={dx}&end_y={dy}");
+        let Ok(body) = self.get_text_with_retry(&url, true) else {
+            return (None, Some(TRANSIT_REASON_UPSTREAM_ERROR.to_string()));
+        };
+        match parse_publictraffic_response(&body) {
+            Ok((Some(route), None)) => (Some(route), None),
+            Ok((None, reason)) => (None, reason),
+            Ok((route, reason)) => (route, reason),
+            Err(_) => (None, Some(TRANSIT_REASON_UPSTREAM_ERROR.to_string())),
+        }
+    }
+
+    pub fn search(
+        &mut self,
+        address: &str,
+        sigungu_code: u32,
+        limit: usize,
+        filters: &[ProfileFilter],
+        only_2027: bool,
+    ) -> Result<SearchResponse, SearchError> {
+        let origin = match self.geocode(address) {
+            Ok(Some(pt)) => pt,
+            Ok(None) => {
+                return Err(SearchError::BadRequest(
+                    "기준 주소를 찾을 수 없습니다. 도로명 또는 지번 주소를 확인해 주세요."
+                        .to_string(),
+                ));
+            }
+            Err(e) => return Err(SearchError::Upstream(format!("기준 주소 조회 실패: {e}"))),
+        };
+
+        let grouped: Vec<(RawInstitution, u32, Vec<MobSlot2027>)> = if only_2027 {
+            let raw_slots = self
+                .fetch_next_mob(sigungu_code)
+                .map_err(|e| SearchError::Upstream(format!("2027 티오 목록 조회 실패: {e}")))?;
+            aggregate_2027_mob(raw_slots)
+        } else {
+            let raw_institutions = self
+                .fetch_institutions(sigungu_code)
+                .map_err(|e| SearchError::Upstream(format!("기관 목록 조회 실패: {e}")))?;
+            let mob_map: HashMap<u64, (u32, Vec<MobSlot2027>)> = self
+                .fetch_next_mob(sigungu_code)
+                .ok()
+                .map(|raw_slots| {
+                    aggregate_2027_mob(raw_slots)
+                        .into_iter()
+                        .filter(|(inst, _, _)| inst.institution_code != 0)
+                        .map(|(inst, quota, slots)| (inst.institution_code, (quota, slots)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            raw_institutions
+                .into_iter()
+                .map(|inst| {
+                    let (quota, slots) =
+                        mob_map.get(&inst.institution_code).cloned().unwrap_or_default();
+                    (inst, quota, slots)
+                })
+                .collect()
+        };
+        let total = grouped.len();
+
+        let mut filtered_out = 0usize;
+        let mut eligible = Vec::with_capacity(total);
+        for (inst, quota_2027, slots_2027) in grouped {
+            if filters.iter().any(|&f| is_restricted_by(&inst, f)) {
+                filtered_out += 1;
+            } else {
+                eligible.push((inst, quota_2027, slots_2027));
+            }
+        }
+
+        let mut candidates: Vec<(RawInstitution, u32, Vec<MobSlot2027>, GeocodedPoint, i64)> =
+            Vec::new();
+        let mut skipped = 0usize;
+
+        for (inst, quota_2027, slots_2027) in eligible {
+            let raw_addr = inst.address.as_deref().unwrap_or("").trim();
+            let geo_addr = clean_geocode_address(raw_addr);
+            if geo_addr.is_empty() {
+                skipped += 1;
+                continue;
+            }
+            match self.geocode(geo_addr) {
+                Ok(Some(pt)) => {
+                    let dist = haversine_m(origin.y, origin.x, pt.y, pt.x).round() as i64;
+                    candidates.push((inst, quota_2027, slots_2027, pt, dist));
+                }
+                Ok(None) | Err(_) => {
+                    skipped += 1;
+                }
+            }
+        }
+
+        candidates.sort_by_key(|(_, _, _, _, dist)| *dist);
+        candidates.truncate(limit);
+
+        let mut items = Vec::with_capacity(candidates.len());
+        for (inst, quota_2027, slots_2027, pt, distance_m) in candidates {
+            let car = self.fetch_car(origin.x, origin.y, pt.x, pt.y);
+            let (transit, transit_reason) = self.fetch_transit(origin.x, origin.y, pt.x, pt.y);
+            let restrictions = extract_restrictions(&inst);
+            items.push(SearchItem {
+                name: inst.name,
+                r#type: inst.inst_type,
+                address: inst.address.unwrap_or_default(),
+                phone: inst.phone_number.filter(|p| !p.trim().is_empty()),
+                distance_m,
+                car,
+                transit,
+                transit_reason,
+                restrictions,
+                quota_2027,
+                slots_2027,
+            });
+        }
+
+        Ok(SearchResponse {
+            origin,
+            items,
+            skipped,
+            filtered_out,
+            total,
+            only_2027,
+        })
+    }
+}
+
+pub fn clean_geocode_address(raw: &str) -> &str {
+    raw.split('*')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_end_matches(',')
+        .trim()
+}
+
+#[derive(Hash, PartialEq, Eq)]
+enum InstGroupKey {
+    Code(u64),
+    Fallback(String, Option<String>),
+}
+
+pub fn aggregate_2027_mob(
+    slots: Vec<RawNextMobSlot>,
+) -> Vec<(RawInstitution, u32, Vec<MobSlot2027>)> {
+    let mut index_by_key: HashMap<InstGroupKey, usize> = HashMap::new();
+    let mut grouped: Vec<(RawInstitution, u32, Vec<MobSlot2027>)> = Vec::new();
+
+    for slot in slots {
+        let start_date = slot.start_date.trim().to_string();
+        if !start_date.starts_with("2027") || slot.vacancy == 0 {
+            continue;
+        }
+        let Some(inst) = slot.institution else {
+            continue;
+        };
+
+        let key = if inst.institution_code != 0 {
+            InstGroupKey::Code(inst.institution_code)
+        } else {
+            InstGroupKey::Fallback(inst.name.clone(), inst.address.clone())
+        };
+
+        let budae = slot
+            .budae
+            .map(|b| b.trim().to_string())
+            .filter(|b| !b.is_empty());
+        let mob_slot = MobSlot2027 {
+            start_date,
+            vacancy: slot.vacancy,
+            budae,
+        };
+
+        if let Some(&idx) = index_by_key.get(&key) {
+            grouped[idx].1 += slot.vacancy;
+            grouped[idx].2.push(mob_slot);
+        } else {
+            let idx = grouped.len();
+            index_by_key.insert(key, idx);
+            grouped.push((inst, slot.vacancy, vec![mob_slot]));
+        }
+    }
+
+    for (_, _, inst_slots) in &mut grouped {
+        inst_slots.sort_by(|a, b| a.start_date.cmp(&b.start_date));
+    }
+
+    grouped
+}
+
+const STATUTORY_CRIMINAL_ORGANS: [&str; 5] = [
+    "법원",
+    "국회",
+    "헌법재판소",
+    "선거관리위원회",
+    "국가인권위원회",
+];
+
+fn has_disease(inst: &RawInstitution, ids: &[u32], keyword: &str) -> bool {
+    inst.restrict_diseases.iter().any(|d| ids.contains(&d.id))
+        || inst
+            .restrict_diseases_text
+            .as_deref()
+            .is_some_and(|t| t.contains(keyword))
+}
+
+fn is_statutory_criminal_organ(inst: &RawInstitution) -> bool {
+    if inst.inst_type != "국가기관" {
+        return false;
+    }
+    let name_matches = STATUTORY_CRIMINAL_ORGANS
+        .iter()
+        .any(|kw| inst.name.contains(kw));
+    let main_matches = inst
+        .main_institution_name
+        .as_deref()
+        .is_some_and(|m| STATUTORY_CRIMINAL_ORGANS.iter().any(|kw| m.contains(kw)));
+    name_matches || main_matches
+}
+
+fn is_criminal_restricted(inst: &RawInstitution) -> bool {
+    inst.sexual_offense_restricted_yn
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("Y"))
+        || inst.inst_type == "사회복지시설"
+        || is_statutory_criminal_organ(inst)
+}
+
+pub fn is_restricted_by(inst: &RawInstitution, filter: ProfileFilter) -> bool {
+    match filter {
+        ProfileFilter::Mental => has_disease(inst, &[22], "정신과질환"),
+        ProfileFilter::Spine => has_disease(inst, &[25], "척추질환"),
+        ProfileFilter::Criminal => is_criminal_restricted(inst),
+        ProfileFilter::Asthma => has_disease(inst, &[27, 30], "기관지천식"),
+        ProfileFilter::Atopy => has_disease(inst, &[26], "아토피피부염"),
+        ProfileFilter::Seizure => has_disease(inst, &[23], "경련성"),
+        ProfileFilter::Tattoo => has_disease(inst, &[24], "문신자해"),
+        ProfileFilter::NoWelfare => inst.inst_type == "사회복지시설",
+    }
+}
+
+fn push_unique_label(out: &mut Vec<String>, label: &str) {
+    let trimmed = label.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_string());
+    }
+}
+
+pub fn extract_restrictions(inst: &RawInstitution) -> Vec<String> {
+    let mut labels = Vec::new();
+    let text = inst.restrict_diseases_text.as_deref().unwrap_or("").trim();
+    if !text.is_empty() {
+        for part in text.split('/') {
+            push_unique_label(&mut labels, part);
+        }
+    } else {
+        for d in &inst.restrict_diseases {
+            push_unique_label(&mut labels, &d.name);
+        }
+    }
+    if inst
+        .sexual_offense_restricted_yn
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("Y"))
+    {
+        push_unique_label(&mut labels, "성범죄 제한");
+    } else if is_statutory_criminal_organ(inst) {
+        push_unique_label(&mut labels, "수형·범죄경력 제한");
+    }
+    labels
+}
+
+#[derive(Debug)]
+pub enum SearchError {
+    BadRequest(String),
+    Upstream(String),
+}
+
+pub fn extract_sigungu_token(query: &str) -> Option<String> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .take(3)
+        .map(|t| {
+            t.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '[' | ']'))
+                .to_string()
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let is_sido = |t: &str| {
+        t.ends_with("특별시")
+            || t.ends_with("광역시")
+            || t.ends_with("특별자치시")
+            || t.ends_with("특별자치도")
+            || t.ends_with('도')
+            || matches!(
+                t,
+                "서울시" | "부산시" | "대구시" | "인천시" | "광주시" | "대전시" | "울산시" | "세종시"
+            )
+    };
+
+    for t in &tokens {
+        if is_sido(t) {
+            continue;
+        }
+        if t.chars().count() >= 2 && (t.ends_with('구') || t.ends_with('군')) {
+            return Some(t.clone());
+        }
+    }
+    for t in &tokens {
+        if is_sido(t) {
+            continue;
+        }
+        if t.chars().count() >= 2 && t.ends_with('시') {
+            return Some(t.clone());
+        }
+    }
+    None
+}
+
+pub fn parse_kakao_address_response(
+    json_str: &str,
+    query: &str,
+) -> Result<Option<GeocodedPoint>, String> {
+    let parsed: KakaoAddressResponse =
+        serde_json::from_str(json_str).map_err(|e| format!("address.json parse error: {e}"))?;
+    if parsed.documents.is_empty() {
+        return Ok(None);
+    }
+
+    let required_token = extract_sigungu_token(query);
+
+    for doc in &parsed.documents {
+        let addr_name = doc
+            .address
+            .as_ref()
+            .and_then(|a| a.address_name.as_deref())
+            .or(doc.address_name.as_deref())
+            .or(doc
+                .road_address
+                .as_ref()
+                .and_then(|r| r.address_name.as_deref()))
+            .unwrap_or("");
+
+        if let Some(ref token) = required_token {
+            let matches_any = addr_name.contains(token.as_str())
+                || doc
+                    .address_name
+                    .as_deref()
+                    .is_some_and(|s| s.contains(token.as_str()))
+                || doc
+                    .road_address
+                    .as_ref()
+                    .and_then(|r| r.address_name.as_deref())
+                    .is_some_and(|s| s.contains(token.as_str()));
+            if !matches_any {
+                continue;
+            }
+        }
+
+        let (Ok(x), Ok(y)) = (doc.x.parse::<f64>(), doc.y.parse::<f64>()) else {
+            continue;
+        };
+        let resolved_addr = if addr_name.is_empty() {
+            query.trim().to_string()
+        } else {
+            addr_name.to_string()
+        };
+        return Ok(Some(GeocodedPoint {
+            x,
+            y,
+            address: resolved_addr,
+        }));
+    }
+
+    Ok(None)
+}
+
+pub fn parse_car_response(json_str: &str) -> Result<Option<CarRoute>, String> {
+    let parsed: CarDirectionsResponse =
+        serde_json::from_str(json_str).map_err(|e| format!("car parse error: {e}"))?;
+    let Some(route) = parsed.routes.first() else {
+        return Ok(None);
+    };
+    if let Some(code) = route.result_code {
+        if code != 0 {
+            return Ok(None);
+        }
+    }
+    let Some(summary) = &route.summary else {
+        return Ok(None);
+    };
+    Ok(Some(CarRoute {
+        minutes: round_1dp(summary.duration / 60.0),
+        km: round_2dp(summary.distance / 1000.0),
+    }))
+}
+
+pub fn parse_publictraffic_response(
+    json_str: &str,
+) -> Result<(Option<TransitRoute>, Option<String>), String> {
+    let parsed: PublicTrafficResponse =
+        serde_json::from_str(json_str).map_err(|e| format!("publictraffic parse error: {e}"))?;
+    if parsed.status != "OK" || parsed.routes.is_empty() {
+        return Ok((None, Some(TRANSIT_REASON_NO_ROUTE.to_string())));
+    }
+
+    let best = parsed
+        .routes
+        .iter()
+        .filter_map(|r| r.properties.as_ref())
+        .filter_map(|p| {
+            let secs = p.total_time?;
+            if !secs.is_finite() || secs < 0.0 {
+                return None;
+            }
+            Some((secs, p))
+        })
+        .min_by(|(a, _), (b, _)| a.total_cmp(b));
+
+    let Some((best_secs, props)) = best else {
+        return Ok((None, Some(TRANSIT_REASON_NO_ROUTE.to_string())));
+    };
+
+    let fare = props
+        .fare
+        .as_ref()
+        .and_then(|f| f.value.or(f.min))
+        .unwrap_or(0);
+
+    Ok((
+        Some(TransitRoute {
+            minutes: round_1dp(best_secs / 60.0),
+            fare,
+            transfers: props.transfers,
+            mode: props.route_type.clone(),
+        }),
+        None,
+    ))
+}
+
+pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
+    const EARTH_RADIUS_M: f64 = 6_371_000.0;
+    let d_lat = (lat2 - lat1).to_radians();
+    let d_lon = (lon2 - lon1).to_radians();
+    let a = (d_lat / 2.0).sin().powi(2)
+        + lat1.to_radians().cos() * lat2.to_radians().cos() * (d_lon / 2.0).sin().powi(2);
+    let c = 2.0 * a.sqrt().atan2((1.0 - a).sqrt());
+    EARTH_RADIUS_M * c
+}
+
+fn round_1dp(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn round_2dp(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+pub fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 3);
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn address_json_hit() {
+        let fixture = r#"{
+            "documents": [{
+                "address": {
+                    "address_name": "서울 강남구 역삼동 736",
+                    "region_2depth_name": "강남구"
+                },
+                "address_name": "서울 강남구 역삼동 736",
+                "x": "127.034268931835",
+                "y": "37.4996427947993"
+            }],
+            "meta": {"total_count": 1}
+        }"#;
+
+        let pt = parse_kakao_address_response(fixture, "서울특별시 강남구 역삼동 736")
+            .expect("valid json")
+            .expect("should hit");
+        assert!((pt.x - 127.034268931835).abs() < 1e-9);
+        assert!((pt.y - 37.4996427947993).abs() < 1e-9);
+        assert_eq!(pt.address, "서울 강남구 역삼동 736");
+    }
+
+    #[test]
+    fn address_json_miss_empty_and_sigungu_mismatch() {
+        let empty_fixture = r#"{"documents":[],"meta":{"total_count":0}}"#;
+        let res = parse_kakao_address_response(empty_fixture, "서울특별시 강남구 없는길 999")
+            .expect("valid json");
+        assert!(res.is_none());
+
+        let mismatch_fixture = r#"{
+            "documents": [{
+                "address": {"address_name": "경기 수원시 영통구 영통동 100"},
+                "address_name": "경기 수원시 영통구 영통동 100",
+                "x": "127.073",
+                "y": "37.251"
+            }]
+        }"#;
+        let res = parse_kakao_address_response(mismatch_fixture, "서울특별시 강남구 영통동 100")
+            .expect("valid json");
+        assert!(
+            res.is_none(),
+            "document losing the query's 시군구 token must be rejected"
+        );
+    }
+
+    #[test]
+    fn car_summary_parse() {
+        let fixture = r#"{
+            "trans_id": "test",
+            "routes": [{
+                "result_code": 0,
+                "result_msg": "길찾기 성공",
+                "summary": {
+                    "distance": 3192,
+                    "duration": 681
+                }
+            }]
+        }"#;
+
+        let car = parse_car_response(fixture)
+            .expect("valid json")
+            .expect("should parse car route");
+        assert_eq!(
+            car,
+            CarRoute {
+                minutes: 11.4,
+                km: 3.19
+            }
+        );
+
+        let no_route =
+            r#"{"routes": [{"result_code": 104, "result_msg": "출발지와 도착지가 5m 이내"}]}"#;
+        assert!(parse_car_response(no_route).expect("valid json").is_none());
+    }
+
+    #[test]
+    fn publictraffic_ok_picks_fastest_of_15() {
+        let mut routes = Vec::new();
+        let times = [
+            3120, 2940, 3450, 2870, 3600, 2520, 2700, 1980, 2100, 2400, 2250, 1845, 2610, 3000,
+            2310,
+        ];
+        assert_eq!(times.len(), 15);
+        for (idx, &secs) in times.iter().enumerate() {
+            let mode = match idx % 3 {
+                0 => "BUS",
+                1 => "SUBWAY",
+                _ => "BUS_AND_SUBWAY",
+            };
+            let fare = if idx == 11 {
+                r#"{"value": 1650}"#.to_string()
+            } else {
+                format!(r#"{{"min": {}, "max": {}}}"#, 1500, 2500)
+            };
+            routes.push(format!(
+                r#"{{"properties":{{"type":"{mode}","totalDistance":20822,"totalTime":{secs},"transfers":{},"fare":{fare}}},"steps":[]}}"#,
+                idx % 3
+            ));
+        }
+        let fixture = format!(
+            r#"{{"status":"OK","properties":{{"total":15,"bus":8,"subway":3,"busAndSubway":4}},"routes":[{}]}}"#,
+            routes.join(",")
+        );
+
+        let (route, reason) = parse_publictraffic_response(&fixture).expect("valid json");
+        assert!(reason.is_none());
+        let route = route.expect("fastest route");
+        // idx 11 has totalTime = 1845s -> 30.75 min -> rounded to 1 decimal = 30.8
+        assert_eq!(route.minutes, 30.8);
+        assert_eq!(route.fare, 1650);
+        assert_eq!(route.transfers, 2);
+        assert_eq!(route.mode, "BUS_AND_SUBWAY");
+
+        // Also check the exact spec sample: 2870s -> 47.8 min
+        let spec_fixture = r#"{
+            "status":"OK",
+            "properties":{"total":1,"bus":0,"subway":1,"busAndSubway":0},
+            "routes":[{"properties":{"type":"SUBWAY","totalDistance":20822,"totalTime":2870,"transfers":0,"fare":{"value":1650}},"steps":[]}]
+        }"#;
+        let (spec_route, spec_reason) =
+            parse_publictraffic_response(spec_fixture).expect("valid json");
+        assert!(spec_reason.is_none());
+        assert_eq!(
+            spec_route.expect("spec route"),
+            TransitRoute {
+                minutes: 47.8,
+                fare: 1650,
+                transfers: 0,
+                mode: "SUBWAY".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn publictraffic_no_results() {
+        let fixture = r#"{"status":"NO_RESULTS","routes":[]}"#;
+        let (route, reason) = parse_publictraffic_response(fixture).expect("valid json");
+        assert!(route.is_none());
+        assert_eq!(reason.as_deref(), Some(TRANSIT_REASON_NO_ROUTE));
+
+        let empty_ok = r#"{"status":"OK","routes":[]}"#;
+        let (route2, reason2) = parse_publictraffic_response(empty_ok).expect("valid json");
+        assert!(route2.is_none());
+        assert_eq!(reason2.as_deref(), Some(TRANSIT_REASON_NO_ROUTE));
+    }
+
+    #[test]
+    fn haversine_known_pair_within_1_percent() {
+        // Seoul City Hall (37.5665, 126.9780) -> Gangnam Station (37.4979, 127.0276)
+        // True great-circle distance is ~8,796 m.
+        let dist = haversine_m(37.5665, 126.9780, 37.4979, 127.0276);
+        let expected = 8_796.0;
+        let rel_err = (dist - expected).abs() / expected;
+        assert!(
+            rel_err < 0.01,
+            "expected ~{expected}m within 1%, got {dist}m (rel_err={rel_err})"
+        );
+    }
+
+    #[test]
+    fn transit_key_missing_path() {
+        let backend = Backend::new(KakaoKey::from_option(None));
+        let (route, reason) = backend.fetch_transit(127.034269, 37.499643, 127.052143, 37.515911);
+        assert!(route.is_none());
+        assert_eq!(reason.as_deref(), Some(TRANSIT_REASON_KEY_MISSING));
+    }
+
+    #[test]
+    fn secrets_env_parsing_and_redacted_debug() {
+        let parsed = parse_secrets_env(
+            "# comment\n\nexport KAKAO_REST_KEY=\"test_secret_value\"\nOTHER=123\n",
+        );
+        assert_eq!(
+            parsed.get("KAKAO_REST_KEY").map(String::as_str),
+            Some("test_secret_value")
+        );
+
+        let key = KakaoKey::from_option(Some("super_secret_key".to_string()));
+        let debug_str = format!("{key:?}");
+        assert!(!debug_str.contains("super_secret_key"));
+        assert!(debug_str.contains("present: true"));
+    }
+
+    #[test]
+    fn sigungu_token_extraction() {
+        assert_eq!(
+            extract_sigungu_token("서울특별시 강남구 역삼동 736").as_deref(),
+            Some("강남구")
+        );
+        assert_eq!(
+            extract_sigungu_token("서울특별시 중구 세종대로 110").as_deref(),
+            Some("중구")
+        );
+        assert_eq!(
+            extract_sigungu_token("경기도 성남시 분당구 판교역로 166").as_deref(),
+            Some("분당구")
+        );
+        assert_eq!(extract_sigungu_token("역삼동 736"), None);
+    }
+
+    #[test]
+    fn percent_roundtrip_korean() {
+        let orig = "서울특별시 강남구 역삼동 736";
+        let enc = percent_encode(orig);
+        assert_eq!(percent_decode(&enc), orig);
+        assert_eq!(
+            percent_decode("서울특별시+강남구+역삼동+736"),
+            "서울특별시 강남구 역삼동 736"
+        );
+    }
+
+    #[test]
+    fn profile_filter_csv_parsing() {
+        assert_eq!(ProfileFilter::parse_csv("").unwrap(), vec![]);
+        assert_eq!(ProfileFilter::parse_csv(" , , ").unwrap(), vec![]);
+        assert_eq!(
+            ProfileFilter::parse_csv("mental, spine, mental, criminal, no_welfare").unwrap(),
+            vec![
+                ProfileFilter::Mental,
+                ProfileFilter::Spine,
+                ProfileFilter::Criminal,
+                ProfileFilter::NoWelfare,
+            ]
+        );
+        assert_eq!(
+            ProfileFilter::parse_csv("asthma,atopy,seizure,tattoo").unwrap(),
+            vec![
+                ProfileFilter::Asthma,
+                ProfileFilter::Atopy,
+                ProfileFilter::Seizure,
+                ProfileFilter::Tattoo,
+            ]
+        );
+        let err = ProfileFilter::parse_csv("mental,bad_value").unwrap_err();
+        assert!(err.contains("bad_value"));
+    }
+
+    #[test]
+    fn institution_filtering_mental_spine_criminal_and_others() {
+        let korail = RawInstitution {
+            name: "한국철도공사수도권동부본부".to_string(),
+            inst_type: "공공단체".to_string(),
+            restrict_diseases_text: Some(
+                "정신과질환/기관지천식, 독성물질 폐질환/척추질환/활동성 폐결핵".to_string(),
+            ),
+            sexual_offense_restricted_yn: Some("N".to_string()),
+            restrict_diseases: vec![
+                RawRestrictDisease {
+                    id: 22,
+                    name: "정신과질환".to_string(),
+                },
+                RawRestrictDisease {
+                    id: 25,
+                    name: "척추질환".to_string(),
+                },
+                RawRestrictDisease {
+                    id: 30,
+                    name: "기관지천식, 독성물질 폐질환".to_string(),
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(is_restricted_by(&korail, ProfileFilter::Mental));
+        assert!(is_restricted_by(&korail, ProfileFilter::Spine));
+        assert!(is_restricted_by(&korail, ProfileFilter::Asthma));
+        assert!(!is_restricted_by(&korail, ProfileFilter::Criminal));
+        assert!(!is_restricted_by(&korail, ProfileFilter::NoWelfare));
+        assert_eq!(
+            extract_restrictions(&korail),
+            vec![
+                "정신과질환",
+                "기관지천식, 독성물질 폐질환",
+                "척추질환",
+                "활동성 폐결핵",
+            ]
+        );
+
+        let court = RawInstitution {
+            name: "서울중앙지방법원".to_string(),
+            inst_type: "국가기관".to_string(),
+            restrict_diseases_text: Some("척추질환/활동성 폐결핵".to_string()),
+            sexual_offense_restricted_yn: Some("N".to_string()),
+            restrict_diseases: vec![RawRestrictDisease {
+                id: 25,
+                name: "척추질환".to_string(),
+            }],
+            ..Default::default()
+        };
+        assert!(is_restricted_by(&court, ProfileFilter::Spine));
+        assert!(is_restricted_by(&court, ProfileFilter::Criminal));
+        assert!(!is_restricted_by(&court, ProfileFilter::Mental));
+        assert_eq!(
+            extract_restrictions(&court),
+            vec!["척추질환", "활동성 폐결핵", "수형·범죄경력 제한"]
+        );
+
+        let nec = RawInstitution {
+            name: "강남구선거관리위원회".to_string(),
+            inst_type: "국가기관".to_string(),
+            sexual_offense_restricted_yn: Some("N".to_string()),
+            ..Default::default()
+        };
+        assert!(is_restricted_by(&nec, ProfileFilter::Criminal));
+        assert_eq!(extract_restrictions(&nec), vec!["수형·범죄경력 제한"]);
+
+        let welfare = RawInstitution {
+            name: "강남구노인통합지원센터".to_string(),
+            inst_type: "사회복지시설".to_string(),
+            restrict_diseases_text: Some("정신과질환/경련성/문신자해".to_string()),
+            sexual_offense_restricted_yn: Some("Y".to_string()),
+            ..Default::default()
+        };
+        assert!(is_restricted_by(&welfare, ProfileFilter::Criminal));
+        assert!(is_restricted_by(&welfare, ProfileFilter::NoWelfare));
+        assert!(is_restricted_by(&welfare, ProfileFilter::Seizure));
+        assert!(is_restricted_by(&welfare, ProfileFilter::Tattoo));
+        assert_eq!(
+            extract_restrictions(&welfare),
+            vec!["정신과질환", "경련성", "문신자해", "성범죄 제한"]
+        );
+
+        let gu_office = RawInstitution {
+            name: "강남구청".to_string(),
+            inst_type: "지방자치단체".to_string(),
+            sexual_offense_restricted_yn: Some("N".to_string()),
+            ..Default::default()
+        };
+        let police = RawInstitution {
+            name: "서울강남경찰서".to_string(),
+            inst_type: "국가기관".to_string(),
+            sexual_offense_restricted_yn: Some("N".to_string()),
+            ..Default::default()
+        };
+        let all_filters = [
+            ProfileFilter::Mental,
+            ProfileFilter::Spine,
+            ProfileFilter::Criminal,
+            ProfileFilter::Asthma,
+            ProfileFilter::Atopy,
+            ProfileFilter::Seizure,
+            ProfileFilter::Tattoo,
+            ProfileFilter::NoWelfare,
+        ];
+        assert!(!all_filters.iter().any(|&f| is_restricted_by(&gu_office, f)));
+        assert!(!all_filters.iter().any(|&f| is_restricted_by(&police, f)));
+        assert!(extract_restrictions(&gu_office).is_empty());
+    }
+
+    #[test]
+    fn aggregate_2027_mob_groups_and_sorts_slots() {
+        let gangnam = RawInstitution {
+            institution_code: 40002830,
+            name: "강남구도시관리공단".to_string(),
+            inst_type: "공공단체".to_string(),
+            ..Default::default()
+        };
+        let korail = RawInstitution {
+            institution_code: 40002215,
+            name: "한국철도공사수도권동부본부".to_string(),
+            inst_type: "공공단체".to_string(),
+            ..Default::default()
+        };
+
+        let slots = vec![
+            RawNextMobSlot {
+                start_date: "2027-04-08".to_string(),
+                vacancy: 1,
+                budae: Some(" 육군훈련소 ".to_string()),
+                institution: Some(RawInstitution {
+                    institution_code: gangnam.institution_code,
+                    name: gangnam.name.clone(),
+                    inst_type: gangnam.inst_type.clone(),
+                    ..Default::default()
+                }),
+            },
+            RawNextMobSlot {
+                start_date: "2027-01-14".to_string(),
+                vacancy: 2,
+                budae: Some("육군훈련소".to_string()),
+                institution: Some(gangnam),
+            },
+            RawNextMobSlot {
+                start_date: "2026-12-10".to_string(),
+                vacancy: 3,
+                budae: Some("육군훈련소".to_string()),
+                institution: Some(RawInstitution {
+                    institution_code: 999,
+                    name: "작년기관".to_string(),
+                    ..Default::default()
+                }),
+            },
+            RawNextMobSlot {
+                start_date: "2027-03-04".to_string(),
+                vacancy: 0,
+                budae: None,
+                institution: Some(RawInstitution {
+                    institution_code: 888,
+                    name: "공석0기관".to_string(),
+                    ..Default::default()
+                }),
+            },
+            RawNextMobSlot {
+                start_date: "2027-02-25".to_string(),
+                vacancy: 3,
+                budae: Some("".to_string()),
+                institution: Some(korail),
+            },
+        ];
+
+        let grouped = aggregate_2027_mob(slots);
+        assert_eq!(grouped.len(), 2);
+        assert_eq!(grouped[0].0.name, "강남구도시관리공단");
+        assert_eq!(grouped[0].1, 3);
+        assert_eq!(
+            grouped[0].2,
+            vec![
+                MobSlot2027 {
+                    start_date: "2027-01-14".to_string(),
+                    vacancy: 2,
+                    budae: Some("육군훈련소".to_string()),
+                },
+                MobSlot2027 {
+                    start_date: "2027-04-08".to_string(),
+                    vacancy: 1,
+                    budae: Some("육군훈련소".to_string()),
+                },
+            ]
+        );
+        assert_eq!(grouped[1].0.name, "한국철도공사수도권동부본부");
+        assert_eq!(grouped[1].1, 3);
+        assert_eq!(
+            grouped[1].2,
+            vec![MobSlot2027 {
+                start_date: "2027-02-25".to_string(),
+                vacancy: 3,
+                budae: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn clean_geocode_address_strips_workplace_notes() {
+        assert_eq!(
+            clean_geocode_address("서울특별시 동대문구 한천로 472 , * 근무지 : 전철 역"),
+            "서울특별시 동대문구 한천로 472"
+        );
+        assert_eq!(
+            clean_geocode_address(" *근무지: 소재지 내 특수학교 등"),
+            ""
+        );
+        assert_eq!(
+            clean_geocode_address("서울특별시 강남구 삼성로 628(삼성동)"),
+            "서울특별시 강남구 삼성로 628(삼성동)"
+        );
+    }
+
+    #[test]
+    fn split_region_and_sigungu_cases() {
+        assert_eq!(
+            split_region_and_sigungu("서울특별시 강남구"),
+            ("서울특별시".to_string(), "강남구".to_string())
+        );
+        assert_eq!(
+            split_region_and_sigungu("경기도 수원시 영통구"),
+            ("경기도".to_string(), "수원시 영통구".to_string())
+        );
+        assert_eq!(
+            split_region_and_sigungu("세종특별자치시 세종시"),
+            ("세종특별자치시".to_string(), "세종시".to_string())
+        );
+        assert_eq!(
+            split_region_and_sigungu("전남광주통합특별시 강진군"),
+            ("전남광주통합특별시".to_string(), "강진군".to_string())
+        );
+    }
+
+    #[test]
+    fn sejong_and_province_city_token_extraction() {
+        assert_eq!(
+            extract_sigungu_token("세종특별자치시 세종시 한누리대로 2023"),
+            None
+        );
+        let sejong_fixture = r#"{
+            "documents": [{
+                "address": {"address_name": "세종특별자치시 소담동 545"},
+                "address_name": "세종특별자치시 한누리대로 2023",
+                "x": "127.302",
+                "y": "36.485"
+            }]
+        }"#;
+        let pt = parse_kakao_address_response(
+            sejong_fixture,
+            "세종특별자치시 세종시 한누리대로 2023, 소담동복합커뮤니티 2층",
+        )
+        .expect("valid json")
+        .expect("sejong should hit without literal 세종시 token");
+        assert_eq!(pt.address, "세종특별자치시 소담동 545");
+
+        assert_eq!(
+            extract_sigungu_token("경기도 과천시 관문로 69").as_deref(),
+            Some("과천시")
+        );
+        assert_eq!(
+            extract_sigungu_token("경기도 수원시 영통구 매탄로 100").as_deref(),
+            Some("영통구")
+        );
+    }
+}

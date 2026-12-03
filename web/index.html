@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>공익맵 — 내 주소 기준 사회복무 기관 거리 조회</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <h1>공익맵 <span class="badge">v2</span></h1>
+      <p class="subtitle">내 주소 기준으로 선택한 지역의 사회복무요원 복무기관을 직선거리 순으로 정렬하고 차량·대중교통 소요시간을 확인합니다.</p>
+    </header>
+
+    <section class="card search-card" aria-label="기관 검색">
+      <form id="search-form" class="search-form" novalidate>
+        <div class="field field-address">
+          <label for="address-input">내 주소</label>
+          <input
+            id="address-input"
+            name="address"
+            type="text"
+            placeholder="예: 서울특별시 강남구 역삼동 736"
+            autocomplete="street-address"
+            required
+          />
+        </div>
+
+        <div class="field field-region">
+          <label for="region-select">광역 구분</label>
+          <select id="region-select" name="region" required disabled>
+            <option value="">불러오는 중...</option>
+          </select>
+        </div>
+
+        <div class="field field-sigungu">
+          <label for="sigungu-select">시·군·구</label>
+          <select id="sigungu-select" name="sigungu" required disabled>
+            <option value="">불러오는 중...</option>
+          </select>
+        </div>
+
+        <div class="field field-limit">
+          <label for="limit-select">표시 개수</label>
+          <select id="limit-select" name="limit">
+            <option value="10" selected>상위 10개</option>
+            <option value="20">상위 20개</option>
+            <option value="30">상위 30개</option>
+          </select>
+        </div>
+
+        <div class="field field-action">
+          <button id="search-btn" type="submit">검색</button>
+        </div>
+
+        <div class="filter-bar">
+          <div class="filter-header">
+            <span class="filter-title">필터 (2027년 티오 및 배정 제한 제외)</span>
+            <button type="button" id="filter-reset-btn" class="filter-reset hidden">초기화</button>
+          </div>
+          <div class="filter-chips" role="group" aria-label="공익 유형 필터">
+            <label class="filter-chip filter-chip-2027 is-checked"><input type="checkbox" id="only-2027-input" checked /><span>2027년 티오만</span></label>
+            <span class="filter-divider" aria-hidden="true"></span>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="mental" /><span>정신과 (정공)</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="spine" /><span>허리·척추 (허공)</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="criminal" /><span>범죄이력 (범공)</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="asthma" /><span>기관지천식</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="atopy" /><span>아토피</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="seizure" /><span>경련성</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="tattoo" /><span>문신·자해</span></label>
+            <label class="filter-chip"><input type="checkbox" name="filter" value="no_welfare" /><span>사회복지시설 제외</span></label>
+          </div>
+        </div>
+      </form>
+      <p class="hint">차량·대중교통 경로는 API 쿼터 절약을 위해 직선거리 상위 N개 기관에 대해서만 조회합니다.</p>
+    </section>
+
+    <div id="error-banner" class="banner banner-error hidden" role="alert"></div>
+
+    <div id="odsay-banner" class="banner banner-info hidden" role="status">
+      <strong>대중교통 API 키 필요:</strong>
+      현재 Kakao REST API 키가 설정되어 있지 않아 대중교통 열이 <code>키 필요</code>로 표시됩니다.
+      환경변수 <code>KAKAO_REST_KEY</code> 또는 <code>~/.config/gongikmap/secrets.env</code>에 키를 추가한 뒤 서버를 재시작해 주세요.
+    </div>
+
+    <section id="summary-section" class="summary-bar hidden" aria-live="polite">
+      <div class="summary-main" id="summary-origin"></div>
+      <div class="summary-stats" id="summary-stats"></div>
+    </section>
+
+    <section id="loading-section" class="loading-box hidden" aria-live="polite">
+      <div class="spinner" aria-hidden="true"></div>
+      <p id="loading-text">기관 좌표를 확인하고 경로를 조회하는 중입니다...</p>
+    </section>
+
+    <section id="results-section" class="card results-card hidden" aria-label="검색 결과">
+      <div class="table-wrap">
+        <table class="results-table">
+          <thead>
+            <tr>
+              <th>기관명</th>
+              <th>유형</th>
+              <th>주소</th>
+              <th>전화</th>
+              <th class="num">2027 티오</th>
+              <th class="num">직선거리</th>
+              <th class="num">자동차</th>
+              <th class="num">대중교통</th>
+            </tr>
+          </thead>
+          <tbody id="results-body"></tbody>
+        </table>
+      </div>
+      <div id="empty-state" class="empty-state hidden">조건에 맞는 기관이 없습니다.</div>
+    </section>
+
+    <footer class="footer">
+      데이터 출처: 공익모아(gongikmoa) · Kakao Local/Mobility/PublicTraffic
+    </footer>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
