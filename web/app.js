@@ -72,6 +72,7 @@
         cb.checked = false;
       });
       syncFilterUI();
+      form.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
 
@@ -315,9 +316,7 @@
       // 기관명
       var nameTd = makeCell("기관명");
       var nameWrap = document.createElement("div");
-      var nameEl = document.createElement("span");
-      nameEl.className = "inst-name";
-      nameEl.textContent = item.name || "-";
+      var nameEl = window.competition.institutionButton(item.institutionCode, item.name);
       nameWrap.appendChild(nameEl);
 
       if (Array.isArray(item.restrictions)) {
@@ -419,6 +418,7 @@
     }
     sigunguSelect.disabled = false;
     searchBtn.disabled = false;
+    sigunguSelect.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
   if (regionSelect) {
@@ -493,11 +493,14 @@
           regionSelect.innerHTML = '<option value="">불러오기 실패</option>';
         }
         sigunguSelect.innerHTML = '<option value="">불러오기 실패</option>';
-        showError(err.message || "지역 목록을 불러오지 못했습니다.");
+        var regionError = document.getElementById("region-error");
+        regionError.textContent = err.message || "지역 목록을 불러오지 못했습니다.";
+        regionError.classList.remove("hidden");
       });
   }
 
   form.addEventListener("submit", function (event) {
+    if (event.defaultPrevented) return;
     event.preventDefault();
     var sequence = ++searchSequence;
     if (searchController) {

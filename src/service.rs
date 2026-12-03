@@ -213,6 +213,7 @@ pub struct MobSlot2027 {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchItem {
+    pub institution_code: u64,
     pub name: String,
     pub r#type: String,
     pub address: String,
@@ -271,9 +272,9 @@ pub struct RawRestrictDisease {
 pub struct RawInstitution {
     #[serde(default)]
     pub institution_code: u64,
-    #[serde(default)]
+    #[serde(default, alias = "insName")]
     pub name: String,
-    #[serde(default, rename = "type")]
+    #[serde(default, rename = "type", alias = "insType")]
     pub inst_type: String,
     #[serde(default)]
     pub main_institution_name: Option<String>,
@@ -470,7 +471,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // Join contiguous batches in input order so equal-distance candidates keep their rank.
-fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+pub(crate) fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
     let batch_size = items.len().div_ceil(6).max(1);
     thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -500,7 +501,11 @@ impl Backend {
         }
     }
 
-    fn get_text_with_retry(&self, url: &str, kakao_auth: bool) -> Result<String, String> {
+    pub(crate) fn get_text_with_retry(
+        &self,
+        url: &str,
+        kakao_auth: bool,
+    ) -> Result<String, String> {
         let key = if kakao_auth {
             self.kakao_key.as_str()
         } else {
@@ -590,7 +595,10 @@ impl Backend {
         Ok(resp)
     }
 
-    fn fetch_institutions(&self, sigungu_code: u32) -> Result<Vec<RawInstitution>, String> {
+    pub(crate) fn fetch_institutions(
+        &self,
+        sigungu_code: u32,
+    ) -> Result<Vec<RawInstitution>, String> {
         let first_url = format!(
             "{GONGIKMOA_INSTITUTIONS_URL}?pageNo=1&pageSize={INSTITUTION_PAGE_SIZE}&sigunguCode={sigungu_code}&includes=restrict_diseases"
         );
@@ -771,6 +779,7 @@ impl Backend {
                 let restrictions = extract_restrictions(&inst);
                 let address = inst.address.unwrap_or_default();
                 SearchItem {
+                    institution_code: inst.institution_code,
                     name: inst.name,
                     r#type: inst.inst_type,
                     workplace_note: workplace_note(&address).map(str::to_owned),
@@ -1144,7 +1153,7 @@ pub fn haversine_m(lat1: f64, lon1: f64, lat2: f64, lon2: f64) -> f64 {
     EARTH_RADIUS_M * c
 }
 
-fn round_1dp(v: f64) -> f64 {
+pub(crate) fn round_1dp(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
