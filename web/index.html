@@ -11,17 +11,22 @@
     <header class="header">
       <h1>공익맵 <span class="badge">v2</span></h1>
       <p class="subtitle">지역별 사회복무요원 복무기관의 통근 거리와 소집일별 경쟁률을 확인합니다.</p>
+      <button type="button" id="compare-open" class="secondary-action" aria-haspopup="dialog">★ 관심 기관 비교함 (0)</button>
+      <button type="button" id="portfolio-share" class="secondary-action">조회 조건 링크 복사</button>
+      <span id="bookmark-status" role="status"></span>
     </header>
 
     <div class="view-tabs" role="tablist" aria-label="조회 방식">
       <button type="button" role="tab" id="commute-tab" aria-controls="commute-panel" aria-selected="true">2027 티오 · 통근 조회</button>
       <button type="button" role="tab" id="competition-tab" aria-controls="competition-panel" aria-selected="false" tabindex="-1">복무지 경쟁률 · 스택 분석</button>
+      <button type="button" role="tab" id="portfolio-tab" aria-controls="portfolio-panel" aria-selected="false" tabindex="-1">1·2지망 포트폴리오</button>
     </div>
 
     <section class="card search-card" aria-label="기관 검색">
       <form id="search-form" class="search-form" novalidate>
         <div class="field field-address">
           <label for="address-input">내 주소</label>
+          <span class="portfolio-only hint" id="portfolio-address-hint">선택 입력 · 통근 경로 확인에 사용</span>
           <span class="competition-only hint" id="distance-hint">선택 입력 · 직선거리 계산에 사용</span>
           <input
             id="address-input"
@@ -174,6 +179,31 @@
       </section>
     </section>
 
+    <section id="portfolio-panel" role="tabpanel" aria-labelledby="portfolio-tab" hidden>
+      <p class="banner banner-info"><strong>병무청 선발 기준</strong> · 1지망 미달 시에만 2지망이 선발됩니다. 기관별 전공·선호도 등 우선순위가 달라 개인 합격 확률은 추정하지 않으며, 과거 실적 근거만 비교합니다.</p>
+      <form id="portfolio-form" class="card portfolio-form">
+        <fieldset><legend>분석 지역 (최대 5곳)</legend><div id="portfolio-districts" class="filter-chips"></div>
+          <button type="button" id="portfolio-add" class="secondary-action">위에서 선택한 시·군·구 추가</button></fieldset>
+        <div class="portfolio-controls">
+          <label>회차<select id="portfolio-round"><option value="1">1차 재학생입영원</option><option value="2">2차 본인선택</option></select></label>
+          <label>내 보유 스택<select id="portfolio-stack"><option value="0">0스택</option><option value="1">1스택</option><option value="2">2스택</option><option value="3">3스택+</option></select></label>
+          <label>최대 대중교통 시간<select id="portfolio-limit"><option value="">전체</option><option value="30">30분</option><option value="45">45분</option><option value="60">60분</option><option value="90">90분</option></select></label>
+        </div>
+        <fieldset><legend>희망 소집월 (여러 개 선택 · 미선택 시 전체)</legend><div class="filter-chips" id="portfolio-months"></div></fieldset>
+        <div class="portfolio-actions"><button class="primary-action" type="submit">포트폴리오 분석</button></div>
+      </form>
+      <p id="portfolio-status" role="status"></p><div id="portfolio-results"></div>
+    </section>
+
+    <dialog id="compare-dialog" aria-labelledby="compare-title">
+      <div class="history-heading"><h2 id="compare-title">관심 기관 비교표</h2>
+        <form method="dialog"><button type="submit" class="secondary-action" autofocus>닫기</button></form></div>
+      <div class="portfolio-actions"><button type="button" id="compare-share" class="secondary-action">비교 링크 복사</button>
+        <button type="button" id="compare-csv" class="secondary-action">비교표 CSV 저장</button>
+        <button type="button" id="compare-clear" class="secondary-action">전체 비우기</button></div>
+      <p id="compare-status" role="status"></p><div id="compare-content"></div>
+    </dialog>
+
     <dialog id="institution-history" aria-labelledby="history-title">
       <div class="history-heading">
         <h2 id="history-title"></h2>
@@ -189,5 +219,6 @@
 
   <script src="/competition.js"></script>
   <script src="/app.js"></script>
+  <script src="/portfolio_compare.js"></script>
 </body>
 </html>

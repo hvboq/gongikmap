@@ -1,4 +1,5 @@
 mod competition;
+mod portfolio;
 mod service;
 
 use std::collections::HashMap;
@@ -39,19 +40,40 @@ fn main() {
     });
 }
 
-fn handle_request(request: Request, backend: &Backend) {
-    if *request.method() != Method::Get {
-        respond_json(request, 405, &json!({ "error": "Method not allowed" }));
-        return;
-    }
-
+fn handle_request(mut request: Request, backend: &Backend) {
     let raw_url = request.url().to_string();
     let (path, query_str) = match raw_url.split_once('?') {
         Some((p, q)) => (p, q),
         None => (raw_url.as_str(), ""),
     };
 
+    let portfolio_api = matches!(path, "/api/portfolio" | "/api/compare");
+    if *request.method() != Method::Get && !(portfolio_api && *request.method() == Method::Post) {
+        respond_json(request, 405, &json!({ "error": "Method not allowed" }));
+        return;
+    }
+
     match path {
+        "/portfolio_compare.js" => serve_static(
+            request,
+            "web/portfolio_compare.js",
+            include_bytes!("../web/portfolio_compare.js"),
+            "application/javascript; charset=utf-8",
+        ),
+        "/api/portfolio" | "/api/compare" => {
+            let params = portfolio::request_params(&mut request, query_str);
+            if path == "/api/portfolio" {
+                respond_result(
+                    request,
+                    params.and_then(|p| portfolio::portfolio(backend, &p)),
+                );
+            } else {
+                respond_result(
+                    request,
+                    params.and_then(|p| portfolio::compare(backend, &p)),
+                );
+            }
+        }
         "/" | "/index.html" => serve_static(
             request,
             "web/index.html",
@@ -224,6 +246,12 @@ fn respond_json<T: serde::Serialize>(request: Request, status: u16, payload: &T)
     let body = serde_json::to_vec(payload)
         .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
     let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    if matches!(
+        request.url().split('?').next(),
+        Some("/api/portfolio" | "/api/compare")
+    ) {
+        resp.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
+    }
     if let Ok(header) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
         resp.add_header(header);
     }
