@@ -28,9 +28,10 @@
             name="address"
             type="text"
             placeholder="예: 서울특별시 강남구 역삼동 736"
-            autocomplete="street-address"
+            autocomplete="off" aria-describedby="privacy-hint"
             required
           />
+          <small id="privacy-hint" class="hint">출발지는 거리·경로 계산에만 쓰이며 브라우저·링크에 저장되지 않습니다. 가까운 역 주소도 입력 가능합니다.</small>
         </div>
 
         <div class="field field-region">
@@ -86,6 +87,20 @@
           <button type="submit" id="competition-submit" class="primary-action">경쟁률 조회</button>
         </div>
 
+        <div class="calendar-controls commute-only">
+          <label>훈련부대 <select id="commute-budae"><option value="all">전체</option><option value="nonsan">육군훈련소</option><option value="other">기타 부대</option><option value="none">부대 미기재</option></select></label>
+          <label>소집일 <input type="date" id="commute-start-date" min="2027-01-01" max="2027-12-31"></label>
+          <label>복무분야 <select id="commute-field"><option value="">전체 분야</option></select></label>
+          <small class="hint">복무분야는 기관 연간 계획 기준</small>
+          <div id="commute-months" class="month-strip" role="group" aria-label="월별 공석"></div>
+        </div>
+        <div class="calendar-controls competition-only">
+          <label>훈련부대 <select id="comp-budae"><option value="all">전체</option><option value="nonsan">육군훈련소</option><option value="other">기타 부대</option><option value="none">부대 미기재</option></select></label>
+          <label>선복무 <select id="comp-seon"><option value="all">전체</option><option value="Y">선복무 Y</option><option value="N">일반 N</option></select></label>
+          <label>복무분야 <select id="comp-field"><option value="">전체 분야</option></select></label>
+          <small class="hint">복무분야는 기관 연간 계획 기준</small>
+          <div id="comp-months" class="month-strip" role="group" aria-label="월별 공석"></div>
+        </div>
         <div class="filter-bar">
           <div class="filter-header">
             <span class="filter-title">공익 유형 필터 · 배정 제한 기관 제외</span>
@@ -149,6 +164,10 @@
       <div id="empty-state" class="empty-state hidden">조건에 맞는 기관이 없습니다.</div>
     </section>
 
+    <section id="unlocated-section" class="card results-card" hidden>
+      <h2>위치 미확정 · 별도 배정 기관 (공석·소집일 확인)</h2>
+      <div id="unlocated-items"></div>
+    </section>
     </div>
 
     <section id="competition-panel" role="tabpanel" aria-labelledby="competition-tab" hidden>
@@ -166,6 +185,7 @@
           </div>
           <label class="filter-chip"><input id="comp-second" type="checkbox" />2지망 상세 보기</label>
         </div>
+        <p class="hint">전공자 우선배정 여부는 병무청 기준에 따라 기관마다 다릅니다.</p>
         <p id="comp-count" class="hint result-count" role="status"></p>
         <div class="table-wrap"><table class="results-table" id="comp-table">
           <thead><tr id="comp-head"></tr></thead><tbody id="comp-body"></tbody>

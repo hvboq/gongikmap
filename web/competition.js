@@ -25,8 +25,65 @@
     return node;
   }
 
-  async function getJSON(url, signal) {
-    const response = await fetch(url, { signal });
+  function calendarControls(prefix, refresh) {
+    const strip = byId(prefix + "-months");
+    const field = byId(prefix + "-field");
+    const budae = byId(prefix + "-budae");
+    let month = "";
+    let totals = [];
+    function months() {
+      strip.replaceChildren(...Array.from({ length: 13 }, (_, i) => {
+        const value = i ? String(i) : "";
+        const label = i ? i + "월" + (totals.length ? " (" + totals[i - 1] + ")" : "") : "전체";
+        const button = element("button", label, "month-chip");
+        button.type = "button";
+        if (i && totals.length && prefix === "comp") {
+          const height = 100 * totals[i - 1] / Math.max(1, ...totals);
+          button.style.setProperty("--month-bar", height + "%");
+        }
+        button.setAttribute("aria-pressed", String(month === value));
+        button.onclick = () => {
+          month = value;
+          months();
+          strip.children[i].focus();
+          refresh();
+        };
+        return button;
+      }));
+    }
+    function fields(names, selected) {
+      field.replaceChildren(new Option("전체 분야", ""));
+      for (const name of new Set([...names, selected].filter(Boolean))) field.add(new Option(name, name));
+      field.value = selected;
+    }
+    months();
+    return {
+      values: () => ({ month, budae: budae.value, serviceField: field.value }),
+      apply(state) {
+        if ("month" in state) month = /^(?:[1-9]|1[0-2])$/.test(state.month) ? String(state.month) : "";
+        if (["all","nonsan","other","none"].includes(state.budae)) budae.value = state.budae;
+        if ("serviceField" in state) fields(Array.from(field.options, o => o.value), state.serviceField || "");
+        months();
+      },
+      render(counts, names) {
+        totals = counts || [];
+        months();
+        fields(names || [], field.value);
+      }
+    };
+  }
+  const calendar = calendarControls("comp", () => loadCompetition());
+
+  function fieldPills(names) {
+    return (names || []).map(name => {
+      const pill = element("span", name, "type-pill");
+      pill.title = "기관 연간 계획 기준";
+      return pill;
+    });
+  }
+
+  async function getJSON(url, signal, payload) {
+    const response = await fetch(url, payload ? {signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)} : {signal});
     const body = await response.json();
     if (!response.ok) throw new Error(body.error || "조회에 실패했습니다 (HTTP " + response.status + ").");
     return body;
@@ -43,10 +100,10 @@
     document.body.classList.toggle("competition-active", active);
     address.required = !active;
     if (active) {
-      address.setAttribute("aria-describedby", "distance-hint");
+      address.setAttribute("aria-describedby", "distance-hint privacy-hint");
       loadCompetition();
     } else {
-      address.removeAttribute("aria-describedby");
+      address.setAttribute("aria-describedby", "privacy-hint");
     }
   }
 
@@ -80,6 +137,8 @@
     if (stack.value !== "") params.set("myStack", stack.value);
     const filters = new FormData(form).getAll("filter");
     if (filters.length) params.set("filters", filters.join(","));
+    for (const [name, value] of Object.entries(calendar.values())) if (value) params.set(name, value);
+    params.set("seonBokMu", byId("comp-seon").value);
     const key = params.toString();
     if (key === queryKey && (!force || pending)) return;
     if (pending) pending.abort();
@@ -91,12 +150,13 @@
     byId("comp-summary").hidden = true;
     status.textContent = params.has("address") ? "경쟁률과 직선거리를 조회하고 있습니다…" : "경쟁률을 조회하고 있습니다…";
     try {
-      const data = await getJSON("/api/competition?" + key, request.signal);
+      const data = await getJSON("/api/competition", request.signal, Object.fromEntries(params));
       if (request.signal.aborted) return;
       report = data;
       sort.querySelector('[value="odds"]').disabled = !params.has("myStack");
       sort.querySelector('[value="distance"]').disabled = !params.has("address");
       if (sort.selectedOptions[0].disabled) sort.value = "low";
+      calendar.render(data.monthVacancy, data.availableServiceFields);
       renderSummary(data.summary);
       renderRows();
       status.textContent = "";
@@ -104,7 +164,11 @@
     } catch (err) {
       if (request.signal.aborted) return;
       queryKey = "";
-      status.textContent = err.message;
+      status.textContent = "조회 실패 · 다시 시도 (" + err.message + ") ";
+      const retry = element("button", "다시 시도", "secondary-action");
+      retry.type = "button";
+      retry.onclick = () => loadCompetition(true);
+      status.append(retry);
     } finally {
       if (pending === request) pending = null;
     }
@@ -125,11 +189,16 @@
     return rate.toFixed(1) + ":1";
   }
 
+  function fetchedTime() {
+    return new Date(report.fetchedAtMs).toLocaleTimeString("ko-KR", {hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"});
+  }
+
   function renderSummary(s) {
     const list = byId("comp-summary");
     list.replaceChildren();
     const metrics = [
-      ["조건 부합 / 전체 소집일", s.eligibleSlots + " / " + s.totalSlots, "배정 제한 제외 " + s.filteredOut + "건"],
+      ["조건 부합 / 전체 소집일", s.eligibleSlots + " / " + s.totalSlots, "필터 제외 " + s.filteredOut + "건"],
+      ["마지막 조회 시각:", fetchedTime()],
       ["총 정원", s.totalVacancy + "명"],
       ["1지망 지원", s.totalFirstChoice + "명"],
       ["평균 1지망 경쟁률", s.totalVacancy ? rateText(s.avgFirstChoiceRate) : "—", "1지망 지원자 합계 ÷ 정원 합계"],
@@ -149,7 +218,7 @@
   }
 
   function switchButton(y, r) {
-    const button = element("button", y + "(" + (y + 1) + " 소집) " + roundName(r), "secondary-action");
+    const button = element("button", r === Number(round.value) ? y + "년 같은 회차 보기" : roundName(r) + " 보기", "secondary-action");
     button.type = "button";
     button.addEventListener("click", () => {
       year.value = String(y);
@@ -166,12 +235,22 @@
     if (report.total === 0) {
       const y = Number(year.value);
       const r = Number(round.value);
-      empty.append(element("p", y + "년 " + roundName(r) + "의 공개된 모집 자료가 없습니다."));
+      empty.append(element("p", byId("sigungu-select").selectedOptions[0].textContent + " " + y + "년 " + roundName(r) + " 집계 자료가 없습니다"));
       const actions = element("div", null, "empty-actions");
       actions.append(switchButton(y > 2021 ? y - 1 : y + 1, r), switchButton(y, r === 1 ? 2 : 1));
-      empty.append(actions);
+      empty.append(element("small", "마지막 조회 시각: " + fetchedTime()), actions);
     } else {
-      empty.textContent = report.items.length ? "입력한 기관명과 일치하는 소집일이 없습니다." : "선택한 배정 제한을 적용하면 남는 소집일이 없습니다.";
+      empty.append(element("p", "조건에 맞는 소집일 없음"));
+      const reset = element("button", "로컬 필터 초기화", "secondary-action");
+      reset.type = "button";
+      reset.onclick = () => {
+        search.value = "";
+        calendar.apply({month: "", budae: "all", serviceField: ""});
+        byId("comp-seon").value = "all";
+        byId("filter-reset-btn").click();
+        loadCompetition(true);
+      };
+      empty.append(reset);
     }
   }
 
@@ -186,7 +265,7 @@
   }
 
   function rateBadge(item, choice) {
-    if (!item.vacancy) return element("span", "정원 없음", "type-pill");
+    if (!item.vacancy) return element("span", "산출 불가", "type-pill");
     const count = item[choice + "ChoiceApplicants"];
     const color = count >= item.vacancy * 5 ? "rate-high" : count <= item.vacancy ? "rate-low" : "";
     return element("span", rateText(item[choice + "ChoiceRate"]), "rate-badge " + color);
@@ -205,7 +284,7 @@
     button.addEventListener("click", () => openHistory(code, button));
     return button;
   }
-  window.competition = { institutionButton };
+  window.competition = { institutionButton, calendarControls, fieldPills };
 
   function cell(label, ...parts) {
     const td = element("td");
@@ -236,7 +315,7 @@
       showEmpty();
       return;
     }
-    const stacks = "1지망 3+ / 2 / 1 / 0스택";
+    const stacks = "1지망 원천분류 3 / 2 / 1 / 0스택";
     const labels = ["기관명", "소집일", "정원", "1지망 경쟁률", stacks];
     if (showOdds) labels.push("내 스택 당첨 확률");
     if (second.checked) labels.push("2지망 경쟁률", "2지망 3+ / 2 / 1 / 0스택");
@@ -247,6 +326,25 @@
       const row = element("tr");
       const name = element("div");
       name.append(institutionButton(item.institutionCode, item.insName), element("span", item.insType, "inst-meta"));
+      name.append(...fieldPills(item.serviceFields), element("span", item.budae || "부대 미기재", "type-pill"));
+      if (item.seonBokMuYn === "Y") name.append(element("span", "선복무", "type-pill"));
+      if (item.jeonGongApplicants > 0) name.append(element("span", "전공 " + item.jeonGongApplicants + "명 (합계 별도)", "type-pill"));
+      const commute = element("button", "통근·경로 확인", "secondary-action");
+      commute.type = "button";
+      commute.onclick = () => {
+        if (address.value.trim() && window.gongikZoneMap?.openRouteDetail) {
+          window.gongikZoneMap.openRouteDetail(item);
+          return;
+        }
+        selectTab(tabs[0]);
+        if (address.value.trim()) window.gongikCommute.refresh();
+        else {
+          byId("error-banner").textContent = "통근 경로를 확인하려면 출발지를 입력해 주세요.";
+          byId("error-banner").classList.remove("hidden");
+          address.focus();
+        }
+      };
+      name.append(commute);
       if (item.restrictions.length) name.append(element("span", "제한 · " + item.restrictions.join(", "), "inst-meta restrict-meta"));
       const first = element("div");
       first.append(rateBadge(item, "first"), element("small", item.firstChoiceApplicants + "명 지원", "sub-detail"));
@@ -270,7 +368,7 @@
       }
       if (showDistance) {
         const m = item.distanceM;
-        row.append(cell("직선거리", element("span", m == null ? "미확인" : m < 1000 ? m + " m" : (m / 1000).toFixed(2) + " km")));
+        row.append(cell("직선거리", element("span", m == null ? "미확인" : item.isHqAddress ? "본청 약 " + (m / 1000).toFixed(2) + " km (실제 배치지 미정)" : m < 1000 ? m + " m" : (m / 1000).toFixed(2) + " km")));
       }
       body.append(row);
     }

@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -210,9 +210,120 @@ pub struct MobSlot2027 {
     pub budae: Option<String>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum BudaeFilter {
+    #[default]
+    All,
+    Nonsan,
+    Other,
+    Unspecified,
+}
+
+impl BudaeFilter {
+    pub(crate) fn matches(&self, value: Option<&str>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Nonsan => value == Some("육군훈련소"),
+            Self::Other => value.is_some_and(|b| b != "육군훈련소"),
+            Self::Unspecified => value.is_none(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SearchOpts {
+    pub month: Option<u32>,
+    pub start_date: Option<String>,
+    pub budae: BudaeFilter,
+    pub service_field: Option<String>,
+}
+impl SearchOpts {
+    fn filter_slots(&self, slots: &mut Vec<MobSlot2027>) -> [u32; 12] {
+        let mut months = [0; 12];
+        slots.retain(|slot| {
+            if !self.budae.matches(slot.budae.as_deref()) {
+                return false;
+            }
+            let month = date_month(&slot.start_date);
+            if let Some(m) = month {
+                months[(m - 1) as usize] += slot.vacancy;
+            }
+            (self.month.is_none() || self.month == month)
+                && self
+                    .start_date
+                    .as_ref()
+                    .is_none_or(|date| date == &slot.start_date)
+        });
+        months
+    }
+
+    pub(crate) fn parse(params: &HashMap<String, String>) -> Result<Self, SearchError> {
+        let string = |key| {
+            params
+                .get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Ok(Self {
+            month: params
+                .get("month")
+                .map(|s| {
+                    s.trim()
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|v| (1..=12).contains(v))
+                        .ok_or_else(|| SearchError::BadRequest("month는 1~12여야 합니다.".into()))
+                })
+                .transpose()?,
+            budae: match params.get("budae").map(String::as_str).unwrap_or("all") {
+                "all" => BudaeFilter::All,
+                "nonsan" => BudaeFilter::Nonsan,
+                "other" => BudaeFilter::Other,
+                "none" => BudaeFilter::Unspecified,
+                _ => {
+                    return Err(SearchError::BadRequest(
+                        "훈련부대 값이 올바르지 않습니다.".into(),
+                    ))
+                }
+            },
+            start_date: string("startDate"),
+            service_field: string("serviceField"),
+        })
+    }
+}
+
+pub(crate) fn date_month(date: &str) -> Option<u32> {
+    date.get(5..7)?
+        .parse()
+        .ok()
+        .filter(|m| (1..=12).contains(m))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnlocatedItem {
+    pub institution_code: u64,
+    pub name: String,
+    pub r#type: String,
+    pub address: String,
+    pub workplace_note: Option<String>,
+    pub phone: Option<String>,
+    pub restrictions: Vec<String>,
+    pub quota_2027: u32,
+    pub slots_2027: Vec<MobSlot2027>,
+    #[serde(default)]
+    pub service_fields: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchItem {
+    pub x: f64,
+    pub y: f64,
+    pub is_hq_address: bool,
+    #[serde(default)]
+    pub service_fields: Vec<String>,
     pub institution_code: u64,
     pub name: String,
     pub r#type: String,
@@ -233,6 +344,9 @@ pub struct SearchItem {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResponse {
+    pub month_summary_2027: [u32; 12],
+    pub available_service_fields: Vec<String>,
+    pub unlocated_items: Vec<UnlocatedItem>,
     pub origin: GeocodedPoint,
     pub items: Vec<SearchItem>,
     pub skipped: usize,
@@ -372,10 +486,55 @@ struct PublicTrafficFare {
     min: Option<i64>,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YearPlanEntry {
+    pub year: u32,
+    pub vacancy: u32,
+    pub service_field_name: String,
+}
+
+#[derive(Hash, Eq, PartialEq, Clone, Copy)]
+struct QuantizedRouteKey {
+    coords: [i32; 4],
+    transit: bool,
+}
+
+impl QuantizedRouteKey {
+    fn new(coords: [f64; 4], transit: bool) -> Self {
+        Self {
+            coords: coords.map(|v| (v * 10000.).round() as i32),
+            transit,
+        }
+    }
+}
+
+#[derive(Clone)]
+enum CachedRouteEntry {
+    Car(CarRoute),
+    Transit(Option<TransitRoute>),
+}
+
+fn insert_timed<K: std::hash::Hash + Eq + Clone, V>(
+    memo: &mut HashMap<K, (Instant, V)>,
+    key: K,
+    value: V,
+    max: usize,
+) {
+    if memo.len() >= max && !memo.contains_key(&key) {
+        if let Some(oldest) = memo.iter().min_by_key(|(_, v)| v.0).map(|(k, _)| k.clone()) {
+            memo.remove(&oldest);
+        }
+    }
+    memo.insert(key, (Instant::now(), value));
+}
+
 pub struct Backend {
+    year_plans_memo: Mutex<HashMap<u64, Vec<YearPlanEntry>>>,
+    route_memo: Mutex<HashMap<QuantizedRouteKey, (Instant, CachedRouteEntry)>>,
     agent: ureq::Agent,
     kakao_key: KakaoKey,
-    geocode_memo: Mutex<HashMap<String, Option<GeocodedPoint>>>,
+    geocode_memo: Mutex<HashMap<String, (Instant, Option<GeocodedPoint>)>>,
     sigungus_memo: Mutex<Option<SigungusResponse>>,
 }
 
@@ -418,9 +577,8 @@ fn fetch_sigungus_for_office(
     for page in 2..=total_pages {
         let url = format!("{GONGIKMOA_SIGUNGUS_URL}?officeCode={office_code}&pageNo={page}");
         let page_body = get_text_with_retry_agent(agent, &url, None)?;
-        let parsed: GongikmoaSigungusPage = serde_json::from_str(&page_body).map_err(|e| {
-            format!("sigungus office {office_code} page {page} parse error: {e}")
-        })?;
+        let parsed: GongikmoaSigungusPage = serde_json::from_str(&page_body)
+            .map_err(|e| format!("sigungus office {office_code} page {page} parse error: {e}"))?;
         items.extend(parsed.items);
     }
 
@@ -494,6 +652,8 @@ impl Backend {
             .timeout_global(Some(UPSTREAM_TIMEOUT))
             .build();
         Self {
+            year_plans_memo: Mutex::default(),
+            route_memo: Mutex::default(),
             agent: config.into(),
             kakao_key,
             geocode_memo: Mutex::default(),
@@ -520,8 +680,8 @@ impl Backend {
         }
 
         let offices_body = self.get_text_with_retry(GONGIKMOA_OFFICES_URL, false)?;
-        let offices: GongikmoaOfficesPage = serde_json::from_str(&offices_body)
-            .map_err(|e| format!("offices parse error: {e}"))?;
+        let offices: GongikmoaOfficesPage =
+            serde_json::from_str(&offices_body).map_err(|e| format!("offices parse error: {e}"))?;
 
         let mut office_codes: Vec<String> = offices
             .items
@@ -543,21 +703,8 @@ impl Backend {
             office_codes.push("2".to_string());
         }
 
-        let results: Vec<Result<Vec<SigunguItem>, String>> = thread::scope(|s| {
-            let handles: Vec<_> = office_codes
-                .iter()
-                .map(|office_code| {
-                    let agent = &self.agent;
-                    s.spawn(move || fetch_sigungus_for_office(agent, office_code))
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| {
-                    h.join()
-                        .unwrap_or_else(|_| Err("sigungus fetch thread panicked".to_string()))
-                })
-                .collect()
+        let results = parallel_map(office_codes, |code| {
+            fetch_sigungus_for_office(&self.agent, &code)
         });
 
         let mut seen_codes = HashSet::new();
@@ -623,7 +770,7 @@ impl Backend {
         Ok(items)
     }
 
-    fn fetch_next_mob(&self, sigungu_code: u32) -> Result<Vec<RawNextMobSlot>, String> {
+    pub(crate) fn fetch_next_mob(&self, sigungu_code: u32) -> Result<Vec<RawNextMobSlot>, String> {
         let url = format!("{GONGIKMOA_NEXT_MOB_URL}?sigunguCode={sigungu_code}");
         let body = self.get_text_with_retry(&url, false)?;
         serde_json::from_str(&body).map_err(|e| format!("next-mob parse error: {e}"))
@@ -634,29 +781,168 @@ impl Backend {
         if trimmed.is_empty() {
             return Ok(None);
         }
-        if let Some(cached) = lock(&self.geocode_memo).get(trimmed) {
-            return Ok(cached.clone());
+        if let Some(point) = self.cached_geocode(trimmed) {
+            return Ok(point);
         }
+        let point = self.geocode_origin(trimmed)?;
+        insert_timed(
+            &mut lock(&self.geocode_memo),
+            trimmed.to_owned(),
+            point.clone(),
+            4096,
+        );
+        Ok(point)
+    }
 
+    fn cached_geocode(&self, address: &str) -> Option<Option<GeocodedPoint>> {
+        lock(&self.geocode_memo)
+            .get(address)
+            .filter(|(at, point)| point.is_some() || at.elapsed() < Duration::from_secs(300))
+            .map(|(_, point)| point.clone())
+    }
+
+    fn institution_points<'a>(
+        &self,
+        raw_addresses: impl Iterator<Item = &'a str>,
+        fetch: impl Fn(&str) -> Option<GeocodedPoint> + Sync,
+    ) -> HashMap<String, Option<GeocodedPoint>> {
+        let addresses: HashSet<_> = raw_addresses
+            .map(clean_geocode_address)
+            .filter(|a| !a.is_empty())
+            .collect();
+        let mut points = HashMap::new();
+        let mut missing = Vec::new();
+        for a in addresses {
+            if let Some(point) = self.cached_geocode(a) {
+                points.insert(a.to_owned(), point);
+            } else {
+                missing.push(a);
+            }
+        }
+        points.extend(parallel_map(missing, |a| (a.to_owned(), fetch(a))));
+        points
+    }
+
+    pub(crate) fn has_kakao_key(&self) -> bool {
+        self.kakao_key.as_str().is_some()
+    }
+
+    pub(crate) fn geocode_origin(&self, trimmed: &str) -> Result<Option<GeocodedPoint>, String> {
         let encoded = percent_encode(trimmed);
-        let (url, use_auth) = if self.kakao_key.as_str().is_some() {
+        let (url, use_auth) = if self.has_kakao_key() {
             (format!("{KAKAO_ADDRESS_URL}?query={encoded}"), true)
         } else {
             (format!("{FALLBACK_GEOCODE_URL}?q={encoded}"), false)
         };
 
         let body = self.get_text_with_retry(&url, use_auth)?;
-        let parsed = parse_kakao_address_response(&body, trimmed)?;
-        lock(&self.geocode_memo).insert(trimmed.to_string(), parsed.clone());
-        Ok(parsed)
+        parse_kakao_address_response(&body, trimmed)
     }
 
-    fn missing_addresses<'a>(&self, addresses: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
-        let memo = lock(&self.geocode_memo);
-        let mut seen = HashSet::new();
-        addresses
-            .filter(|&addr| !addr.is_empty() && !memo.contains_key(addr) && seen.insert(addr))
-            .collect()
+    pub(crate) fn fetch_year_plans_cached(&self, code: u64) -> Result<Vec<YearPlanEntry>, String> {
+        if let Some(plans) = lock(&self.year_plans_memo).get(&code) {
+            return Ok(plans.clone());
+        }
+        let body = self.get_text_with_retry(
+            &format!("https://apiv2.gongikmoa.com/gov/mob/year-plans/{code}"),
+            false,
+        )?;
+        let mut plans: Vec<YearPlanEntry> =
+            serde_json::from_str(&body).map_err(|e| e.to_string())?;
+        plans.sort_by_key(|p| std::cmp::Reverse(p.year));
+        let mut memo = lock(&self.year_plans_memo);
+        if memo.len() >= 2048 && !memo.contains_key(&code) {
+            if let Some(k) = memo.keys().next().copied() {
+                memo.remove(&k);
+            }
+        }
+        memo.insert(code, plans.clone());
+        Ok(plans)
+    }
+
+    pub(crate) fn fetch_service_fields_for_codes(
+        &self,
+        codes: &[u64],
+    ) -> HashMap<u64, Vec<String>> {
+        let mut distinct = codes.to_vec();
+        distinct.sort_unstable();
+        distinct.dedup();
+        distinct.retain(|&c| c > 0);
+        let names = |plans: &[YearPlanEntry]| {
+            let mut fields = Vec::new();
+            for plan in plans {
+                let name = plan.service_field_name.trim();
+                if !name.is_empty() && !fields.iter().any(|s| s == name) {
+                    fields.push(name.to_owned());
+                }
+            }
+            fields
+        };
+        let mut result = HashMap::new();
+        {
+            let memo = lock(&self.year_plans_memo);
+            distinct.retain(|code| {
+                if let Some(plans) = memo.get(code) {
+                    result.insert(*code, names(plans));
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        result.extend(parallel_map(distinct, |code| {
+            (
+                code,
+                names(&self.fetch_year_plans_cached(code).unwrap_or_default()),
+            )
+        }));
+        result
+    }
+
+    fn cached_route(&self, key: QuantizedRouteKey) -> Option<CachedRouteEntry> {
+        lock(&self.route_memo)
+            .get(&key)
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(900))
+            .map(|(_, v)| v.clone())
+    }
+
+    pub(crate) fn fetch_car_cached(&self, ox: f64, oy: f64, dx: f64, dy: f64) -> Option<CarRoute> {
+        let key = QuantizedRouteKey::new([ox, oy, dx, dy], false);
+        if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
+            return Some(route);
+        }
+        let route = self.fetch_car(ox, oy, dx, dy)?;
+        insert_timed(
+            &mut lock(&self.route_memo),
+            key,
+            CachedRouteEntry::Car(route.clone()),
+            1024,
+        );
+        Some(route)
+    }
+
+    pub(crate) fn fetch_transit_cached(
+        &self,
+        ox: f64,
+        oy: f64,
+        dx: f64,
+        dy: f64,
+    ) -> (Option<TransitRoute>, Option<String>) {
+        let key = QuantizedRouteKey::new([ox, oy, dx, dy], true);
+        if let Some(CachedRouteEntry::Transit(route)) = self.cached_route(key) {
+            let reason = route.is_none().then(|| TRANSIT_REASON_NO_ROUTE.to_owned());
+            return (route, reason);
+        }
+        let result = self.fetch_transit(ox, oy, dx, dy);
+        if result.0.is_some() || result.1.as_deref() == Some(TRANSIT_REASON_NO_ROUTE) {
+            insert_timed(
+                &mut lock(&self.route_memo),
+                key,
+                CachedRouteEntry::Transit(result.0.clone()),
+                1024,
+            );
+        }
+        result
     }
 
     fn fetch_car(&self, ox: f64, oy: f64, dx: f64, dy: f64) -> Option<CarRoute> {
@@ -672,7 +958,7 @@ impl Backend {
         dx: f64,
         dy: f64,
     ) -> (Option<TransitRoute>, Option<String>) {
-        if self.kakao_key.as_str().is_none() {
+        if !self.has_kakao_key() {
             return (None, Some(TRANSIT_REASON_KEY_MISSING.to_string()));
         }
         let url = format!("{KAKAO_TRANSIT_URL}?start_x={ox}&start_y={oy}&end_x={dx}&end_y={dy}");
@@ -695,7 +981,26 @@ impl Backend {
         filters: &[ProfileFilter],
         only_2027: bool,
     ) -> Result<SearchResponse, SearchError> {
-        let origin = match self.geocode(address) {
+        self.search_with_opts(
+            address,
+            sigungu_code,
+            limit,
+            filters,
+            only_2027,
+            &SearchOpts::default(),
+        )
+    }
+
+    pub fn search_with_opts(
+        &self,
+        address: &str,
+        sigungu_code: u32,
+        limit: usize,
+        filters: &[ProfileFilter],
+        only_2027: bool,
+        opts: &SearchOpts,
+    ) -> Result<SearchResponse, SearchError> {
+        let origin = match self.geocode_origin(address) {
             Ok(Some(pt)) => pt,
             Ok(None) => {
                 return Err(SearchError::BadRequest(
@@ -727,58 +1032,131 @@ impl Backend {
             raw_institutions
                 .into_iter()
                 .map(|inst| {
-                    let (quota, slots) =
-                        mob_map.get(&inst.institution_code).cloned().unwrap_or_default();
+                    let (quota, slots) = mob_map
+                        .get(&inst.institution_code)
+                        .cloned()
+                        .unwrap_or_default();
                     (inst, quota, slots)
                 })
                 .collect()
         };
         let total = grouped.len();
 
-        let mut filtered_out = 0usize;
-        let mut eligible = Vec::with_capacity(total);
-        for (inst, quota_2027, slots_2027) in grouped {
+        let mut eligible = Vec::new();
+        for (inst, _, mut slots) in grouped {
             if filters.iter().any(|&f| is_restricted_by(&inst, f)) {
-                filtered_out += 1;
-            } else {
-                eligible.push((inst, quota_2027, slots_2027));
+                continue;
             }
+            let months = opts.filter_slots(&mut slots);
+            if only_2027 && slots.is_empty() && months == [0; 12] {
+                continue;
+            }
+            eligible.push((inst, slots, months));
         }
-
-        let missing = self.missing_addresses(eligible.iter().map(|(inst, _, _)| {
-            clean_geocode_address(inst.address.as_deref().unwrap_or_default())
-        }));
-        parallel_map(missing, |address| {
-            let _ = self.geocode(address);
-        });
-
+        // A selected field affects every month's histogram, including months outside the result list.
+        let mut fields = if opts.service_field.is_some() {
+            self.fetch_service_fields_for_codes(
+                &eligible
+                    .iter()
+                    .map(|(i, ..)| i.institution_code)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            HashMap::new()
+        };
+        let mut month_summary_2027 = [0; 12];
+        let eligible: Vec<_> = eligible
+            .into_iter()
+            .filter_map(|(inst, slots, months)| {
+                if opts.service_field.as_ref().is_some_and(|field| {
+                    !fields
+                        .get(&inst.institution_code)
+                        .is_some_and(|v| v.contains(field))
+                }) {
+                    return None;
+                }
+                for (total, count) in month_summary_2027.iter_mut().zip(months) {
+                    *total += count;
+                }
+                let quota = slots.iter().map(|s| s.vacancy).sum();
+                (!only_2027 || quota > 0).then_some((inst, quota, slots))
+            })
+            .collect();
+        let filtered_out = total - eligible.len();
+        let points = self.institution_points(
+            eligible.iter().filter_map(|(i, ..)| i.address.as_deref()),
+            |a| self.geocode(a).ok().flatten(),
+        );
         let mut candidates: Vec<(RawInstitution, u32, Vec<MobSlot2027>, GeocodedPoint, i64)> =
             Vec::new();
-        let mut skipped = 0usize;
+        let mut unlocated_items = Vec::new();
 
         for (inst, quota_2027, slots_2027) in eligible {
             let raw_addr = inst.address.as_deref().unwrap_or("").trim();
             let geo_addr = clean_geocode_address(raw_addr);
-            let point = lock(&self.geocode_memo).get(geo_addr).cloned().flatten();
+            let point = points.get(geo_addr).cloned().flatten();
             if let Some(pt) = point {
                 let dist = haversine_m(origin.y, origin.x, pt.y, pt.x).round() as i64;
                 candidates.push((inst, quota_2027, slots_2027, pt, dist));
             } else {
-                skipped += 1;
+                unlocated_items.push(UnlocatedItem {
+                    restrictions: extract_restrictions(&inst),
+                    workplace_note: workplace_note(raw_addr).map(str::to_owned),
+                    institution_code: inst.institution_code,
+                    name: inst.name,
+                    r#type: inst.inst_type,
+                    address: inst.address.unwrap_or_default(),
+                    phone: inst.phone_number,
+                    quota_2027,
+                    slots_2027,
+                    service_fields: vec![],
+                });
             }
         }
 
-        candidates.sort_by_key(|(_, _, _, _, dist)| *dist);
+        candidates.sort_by_key(|(i, _, _, _, dist)| (*dist, i.institution_code));
+        let mut field_codes: Vec<_> = candidates
+            .iter()
+            .filter(|(_, quota, ..)| *quota > 0)
+            .map(|(i, ..)| i.institution_code)
+            .collect();
         candidates.truncate(limit);
 
+        let skipped = unlocated_items.len();
+        unlocated_items.sort_by_key(|i| (i.quota_2027 == 0, i.institution_code));
+        unlocated_items.truncate(50);
+        if opts.service_field.is_none() {
+            field_codes.extend(
+                candidates
+                    .iter()
+                    .map(|(i, ..)| i.institution_code)
+                    .chain(unlocated_items.iter().map(|i| i.institution_code)),
+            );
+            fields = self.fetch_service_fields_for_codes(&field_codes);
+        }
+        let available_service_fields = all_fields(&fields);
+        for item in &mut unlocated_items {
+            item.service_fields = fields
+                .get(&item.institution_code)
+                .cloned()
+                .unwrap_or_default();
+        }
         let items = parallel_map(
             candidates,
             |(inst, quota_2027, slots_2027, pt, distance_m)| {
-                let car = self.fetch_car(origin.x, origin.y, pt.x, pt.y);
-                let (transit, transit_reason) = self.fetch_transit(origin.x, origin.y, pt.x, pt.y);
+                let car = self.fetch_car_cached(origin.x, origin.y, pt.x, pt.y);
+                let (transit, transit_reason) =
+                    self.fetch_transit_cached(origin.x, origin.y, pt.x, pt.y);
                 let restrictions = extract_restrictions(&inst);
                 let address = inst.address.unwrap_or_default();
                 SearchItem {
+                    x: pt.x,
+                    y: pt.y,
+                    is_hq_address: workplace_note(&address).is_some(),
+                    service_fields: fields
+                        .get(&inst.institution_code)
+                        .cloned()
+                        .unwrap_or_default(),
                     institution_code: inst.institution_code,
                     name: inst.name,
                     r#type: inst.inst_type,
@@ -797,6 +1175,9 @@ impl Backend {
         );
 
         Ok(SearchResponse {
+            month_summary_2027,
+            available_service_fields,
+            unlocated_items,
             origin,
             items,
             skipped,
@@ -808,7 +1189,14 @@ impl Backend {
     }
 }
 
-fn workplace_note(raw: &str) -> Option<&str> {
+pub(crate) fn all_fields(fields: &HashMap<u64, Vec<String>>) -> Vec<String> {
+    let mut names: Vec<_> = fields.values().flatten().cloned().collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+pub fn workplace_note(raw: &str) -> Option<&str> {
     let note = raw.split_once('*')?.1.trim();
     (!note.is_empty()).then_some(note)
 }
@@ -1105,7 +1493,10 @@ pub fn parse_publictraffic_response(
 ) -> Result<(Option<TransitRoute>, Option<String>), String> {
     let parsed: PublicTrafficResponse =
         serde_json::from_str(json_str).map_err(|e| format!("publictraffic parse error: {e}"))?;
-    if parsed.status != "OK" || parsed.routes.is_empty() {
+    if parsed.status != "OK" && parsed.status != "NO_RESULTS" {
+        return Ok((None, Some(TRANSIT_REASON_UPSTREAM_ERROR.to_string())));
+    }
+    if parsed.status == "NO_RESULTS" || parsed.routes.is_empty() {
         return Ok((None, Some(TRANSIT_REASON_NO_ROUTE.to_string())));
     }
 
@@ -1123,7 +1514,7 @@ pub fn parse_publictraffic_response(
         .min_by(|(a, _), (b, _)| a.total_cmp(b));
 
     let Some((best_secs, props)) = best else {
-        return Ok((None, Some(TRANSIT_REASON_NO_ROUTE.to_string())));
+        return Ok((None, Some(TRANSIT_REASON_UPSTREAM_ERROR.to_string())));
     };
 
     let fare = props
@@ -1157,7 +1548,7 @@ pub(crate) fn round_1dp(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn round_2dp(v: f64) -> f64 {
+pub(crate) fn round_2dp(v: f64) -> f64 {
     (v * 100.0).round() / 100.0
 }
 
@@ -1300,10 +1691,79 @@ mod tests {
     #[test]
     fn batch_geocoding_only_requests_distinct_nonempty_cache_misses() {
         let backend = Backend::new(KakaoKey::from_option(None));
-        lock(&backend.geocode_memo).insert("no result".into(), None);
-        let addresses = ["", "no result", "first", "first, * note", "second", "first"];
-        let missing = backend.missing_addresses(addresses.into_iter().map(clean_geocode_address));
-        assert_eq!(missing, ["first", "second"]);
+        lock(&backend.geocode_memo).insert("no result".into(), (Instant::now(), None));
+        assert!(backend.geocode("no result").unwrap().is_none());
+        let count = std::sync::atomic::AtomicUsize::new(0);
+        let points = backend.institution_points(
+            ["", "no result", "first", "first, * note", "second", "first"].into_iter(),
+            |a| {
+                assert!(["first", "second"].contains(&a));
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(points.len(), 3);
+        assert_eq!(count.into_inner(), 2);
+    }
+
+    #[test]
+    fn calendar_keeps_other_months_and_filters_individual_slots() {
+        let mut slots = [
+            (1, None, 1),
+            (2, Some("육군훈련소"), 2),
+            (2, None, 3),
+            (3, None, 4),
+        ]
+        .map(|(month, budae, vacancy)| MobSlot2027 {
+            start_date: format!("2027-{month:02}-01"),
+            budae: budae.map(str::to_owned),
+            vacancy,
+        })
+        .to_vec();
+        let opts = SearchOpts {
+            month: Some(2),
+            start_date: Some("2027-02-01".into()),
+            budae: BudaeFilter::Unspecified,
+            ..Default::default()
+        };
+        assert_eq!(opts.filter_slots(&mut slots)[..3], [1, 3, 4]);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].vacancy, 3);
+    }
+
+    #[test]
+    fn cache_ttls_bounds_and_transient_routes() {
+        let backend = Backend::new(KakaoKey::from_option(None));
+        let old = Instant::now() - Duration::from_secs(901);
+        lock(&backend.geocode_memo).insert("expired".into(), (old, None));
+        assert!(backend.cached_geocode("expired").is_none());
+        let key = QuantizedRouteKey::new([127., 37., 127.1, 37.1], true);
+        lock(&backend.route_memo).insert(key, (old, CachedRouteEntry::Transit(None)));
+        assert!(backend.cached_route(key).is_none());
+        insert_timed(
+            &mut lock(&backend.route_memo),
+            key,
+            CachedRouteEntry::Transit(None),
+            1,
+        );
+        assert_eq!(
+            backend
+                .fetch_transit_cached(127.00001, 37., 127.1, 37.1)
+                .1
+                .as_deref(),
+            Some(TRANSIT_REASON_NO_ROUTE)
+        );
+        let mut memo = HashMap::from([(1, (old, 1))]);
+        insert_timed(&mut memo, 2, 2, 1);
+        assert_eq!(memo.len(), 1);
+        assert!(!memo.contains_key(&1));
+        assert_eq!(
+            parse_publictraffic_response(r#"{"status":"ERROR"}"#)
+                .unwrap()
+                .1
+                .as_deref(),
+            Some(TRANSIT_REASON_UPSTREAM_ERROR)
+        );
     }
 
     #[test]
@@ -1330,7 +1790,7 @@ mod tests {
                 y: 37.0,
                 address: name.clone(),
             };
-            lock(&backend.geocode_memo).insert(name.clone(), Some(point));
+            lock(&backend.geocode_memo).insert(name.clone(), (Instant::now(), Some(point)));
             assert_eq!(backend.fetch_sigungus().unwrap().regions, ["서울"]);
             backend.geocode(&name).unwrap().unwrap().address
         });
@@ -1802,10 +2262,7 @@ mod tests {
             clean_geocode_address("서울특별시 동대문구 한천로 472 , * 근무지 : 전철 역"),
             "서울특별시 동대문구 한천로 472"
         );
-        assert_eq!(
-            clean_geocode_address(" *근무지: 소재지 내 특수학교 등"),
-            ""
-        );
+        assert_eq!(clean_geocode_address(" *근무지: 소재지 내 특수학교 등"), "");
         assert_eq!(
             clean_geocode_address("서울특별시 강남구 삼성로 628(삼성동)"),
             "서울특별시 강남구 삼성로 628(삼성동)"

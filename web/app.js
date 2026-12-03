@@ -26,6 +26,35 @@
   var resultsBody = document.getElementById("results-body");
   var emptyState = document.getElementById("empty-state");
 
+  const calendar = window.competition.calendarControls("commute", refresh);
+  const dateInput = document.getElementById("commute-start-date");
+  let pendingPublicState;
+  for (const id of ["commute-budae", "commute-field", "commute-start-date"]) {
+    document.getElementById(id).addEventListener("change", () => {
+      if (addressInput.value.trim()) refresh();
+    });
+  }
+
+  function refresh() { form.requestSubmit(searchBtn); }
+  function getState() {
+    return {region: regionSelect.value, sigungu: sigunguSelect.value, limit: limitSelect.value,
+      only2027: only2027Input.checked, ...calendar.values(), startDate: dateInput.value};
+  }
+  function applyPublicState(state) {
+    if (!allSigungus.length) { pendingPublicState = state; return; }
+    const district = allSigungus.find(i => String(i.code) === String(state.sigungu));
+    if (district || state.region) {
+      regionSelect.value = district?.region || state.region;
+      populateSigungusForRegion(regionSelect.value, state.sigungu);
+    }
+    if (["10","20","30"].includes(String(state.limit))) limitSelect.value = String(state.limit);
+    if ("only2027" in state) only2027Input.checked = ![false, "false", "0", 0].includes(state.only2027);
+    if ("startDate" in state) dateInput.value = state.startDate || "";
+    calendar.apply(state);
+    syncFilterUI();
+  }
+  window.gongikCommute = { getState, applyPublicState, refresh };
+
   function getSelectedFilters() {
     return filterCheckboxes
       .filter(function (cb) {
@@ -161,17 +190,30 @@
         sub.textContent = text;
         td.appendChild(sub);
 
-        td.title = item.slots2027
-          .map(function (s) {
-            return (
-              s.startDate +
-              " " +
-              s.vacancy +
-              "명" +
-              (s.budae ? " (" + s.budae + ")" : "")
-            );
-          })
-          .join("\n");
+        const labels = item.slots2027.map(slot => slot.startDate + " · " + slot.vacancy + "명 · " + (slot.budae || "부대 미기재"));
+        if (labels.length > 2) {
+          const toggle = document.createElement("button");
+          toggle.type = "button";
+          toggle.className = "slot-expand-btn";
+          toggle.textContent = "전체 소집일 보기";
+          toggle.setAttribute("aria-expanded", "false");
+          const list = document.createElement("ul");
+          list.className = "slot-detail-list";
+          list.hidden = true;
+          for (const label of labels) {
+            const li = document.createElement("li");
+            li.textContent = label;
+            list.append(li);
+          }
+          toggle.onclick = () => {
+            list.hidden = !list.hidden;
+            toggle.setAttribute("aria-expanded", String(!list.hidden));
+            toggle.textContent = list.hidden ? "전체 소집일 보기" : "소집일 접기";
+          };
+          td.append(toggle, list);
+        } else {
+          sub.textContent = labels.join(" / ");
+        }
       }
     } else {
       var none = document.createElement("span");
@@ -253,7 +295,20 @@
   }
 
   function renderResults(data) {
-    resultsBody.innerHTML = "";
+    resultsBody.replaceChildren();
+    calendar.render(data.monthSummary2027, data.availableServiceFields);
+    const unlocated = data.unlocatedItems || [];
+    document.getElementById("unlocated-section").hidden = !unlocated.length;
+    const unlocatedList = document.getElementById("unlocated-items");
+    unlocatedList.replaceChildren();
+    for (const item of unlocated) {
+      const block = document.createElement("article");
+      const meta = document.createElement("p");
+      meta.textContent = [item.type, item.address || item.workplaceNote, item.phone].filter(Boolean).join(" · ");
+      block.append(window.competition.institutionButton(item.institutionCode, item.name),
+        ...window.competition.fieldPills(item.serviceFields), meta, ...renderQuota2027Cell(item, data.quota2027Known).childNodes);
+      unlocatedList.append(block);
+    }
 
     var items = Array.isArray(data.items) ? data.items : [];
     var missingKey =
@@ -287,7 +342,7 @@
           (data.total || 0) +
           "개 중 조건 부합 " +
           matched +
-          "개 (제한 제외 " +
+          "개 (조건 제외 " +
           data.filteredOut +
           "개) · 상위 " +
           items.length +
@@ -299,7 +354,7 @@
       ];
     }
     if (typeof data.skipped === "number" && data.skipped > 0) {
-      statParts.push("좌표 미확인 제외 " + data.skipped + "개");
+      statParts.push("좌표 미확인 " + data.skipped + "개");
     }
     summaryStats.textContent = statParts.join(" · ");
     summarySection.classList.remove("hidden");
@@ -334,10 +389,11 @@
       if (item.workplaceNote) {
         var note = document.createElement("span");
         note.className = "inst-meta workplace-note";
-        note.textContent = "근무지 별도배정";
+        note.textContent = item.isHqAddress ? "실제 배치 학교/역 미정" : "근무지 별도배정";
         note.title = item.workplaceNote;
         nameWrap.appendChild(note);
       }
+      nameWrap.append(...window.competition.fieldPills(item.serviceFields));
       nameTd.appendChild(nameWrap);
       tr.appendChild(nameTd);
 
@@ -375,7 +431,14 @@
 
       // 직선거리
       var distTd = makeCell("직선거리", "num");
-      distTd.textContent = formatDistance(item.distanceM);
+      distTd.textContent = item.isHqAddress ? "본청 약 " + (item.distanceM / 1000).toFixed(2) + " km" : formatDistance(item.distanceM);
+      const route = document.createElement("button");
+      route.type = "button";
+      route.className = "secondary-action";
+      route.textContent = "경로·지도";
+      route.disabled = !window.gongikZoneMap?.openRouteDetail;
+      route.onclick = () => window.gongikZoneMap?.openRouteDetail?.(item);
+      distTd.append(route);
       tr.appendChild(distTd);
 
       // 자동차
@@ -388,6 +451,7 @@
     });
 
     resultsSection.classList.remove("hidden");
+    window.dispatchEvent(new CustomEvent("gongik:results-rendered", {detail: data}));
   }
 
   function populateSigungusForRegion(region, preferredCode) {
@@ -486,6 +550,7 @@
             defaultRegion,
             defaultRegion === "서울특별시" ? "11680" : ""
           );
+          if (pendingPublicState) { applyPublicState(pendingPublicState); pendingPublicState = null; }
         }
       })
       .catch(function (err) {
@@ -512,7 +577,6 @@
 
     var address = addressInput.value.trim();
     var sigungu = sigunguSelect.value;
-    var limit = limitSelect.value;
 
     if (!address) {
       showError("내 주소를 입력해 주세요.");
@@ -527,22 +591,12 @@
 
     searchController = new AbortController();
     setLoading(true);
-    var url =
-      "/api/search?address=" +
-      encodeURIComponent(address) +
-      "&sigungu=" +
-      encodeURIComponent(sigungu) +
-      "&limit=" +
-      encodeURIComponent(limit) +
-      "&only2027=" +
-      (only2027Input && !only2027Input.checked ? "false" : "true");
-
-    var selectedFilters = getSelectedFilters();
-    if (selectedFilters.length > 0) {
-      url += "&filters=" + encodeURIComponent(selectedFilters.join(","));
-    }
-
-    fetch(url, { signal: searchController.signal })
+    fetch("/api/search", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({...getState(), address, filters: getSelectedFilters()}),
+      signal: searchController.signal
+    })
       .then(function (resp) {
         return resp.json().then(function (body) {
           return { ok: resp.ok, status: resp.status, body: body };

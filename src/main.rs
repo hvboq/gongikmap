@@ -3,6 +3,7 @@ mod service;
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::sync::Arc;
 use std::thread;
 
@@ -39,16 +40,22 @@ fn main() {
     });
 }
 
-fn handle_request(request: Request, backend: &Backend) {
-    if *request.method() != Method::Get {
-        respond_json(request, 405, &json!({ "error": "Method not allowed" }));
-        return;
-    }
-
+fn handle_request(mut request: Request, backend: &Backend) {
     let raw_url = request.url().to_string();
     let (path, query_str) = match raw_url.split_once('?') {
         Some((p, q)) => (p, q),
         None => (raw_url.as_str(), ""),
+    };
+
+    if !(*request.method() == Method::Get
+        || (*request.method() == Method::Post
+            && matches!(path, "/api/search" | "/api/competition")))
+    {
+        return respond_json(request, 405, &json!({"error":"Method not allowed"}));
+    }
+    let params = match parse_request_params(&mut request, query_str) {
+        Ok(p) => p,
+        Err(error) => return respond_json(request, 400, &json!({ "error": error })),
     };
 
     match path {
@@ -79,14 +86,34 @@ fn handle_request(request: Request, backend: &Backend) {
             include_bytes!("../web/competition.js"),
             "application/javascript; charset=utf-8",
         ),
-        "/api/competition" => respond_result(
-            request,
-            competition::competition(backend, &parse_query(query_str)),
-        ),
-        "/api/institution-history" => respond_result(
-            request,
-            competition::history(backend, &parse_query(query_str)),
-        ),
+        "/api/competition" => respond_result(request, competition::competition(backend, &params)),
+        "/api/institution-history" => {
+            respond_result(request, competition::history(backend, &params))
+        }
+        "/api/service-fields" => {
+            let Some(codes) = params
+                .get("codes")
+                .and_then(|s| {
+                    s.split(',')
+                        .take(81)
+                        .map(|v| v.trim().parse::<u64>().ok().filter(|c| *c > 0))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .filter(|v| (1..=80).contains(&v.len()))
+            else {
+                return respond_json(
+                    request,
+                    400,
+                    &json!({"error":"기관 코드를 1~80개 입력해 주세요."}),
+                );
+            };
+            let fields = backend.fetch_service_fields_for_codes(&codes);
+            respond_json(
+                request,
+                200,
+                &json!({"allFields":service::all_fields(&fields),"fieldsByCode":fields}),
+            );
+        }
         "/api/sigungus" => match backend.fetch_sigungus() {
             Ok(resp) => respond_json(request, 200, &resp),
             Err(e) => respond_json(
@@ -96,7 +123,6 @@ fn handle_request(request: Request, backend: &Backend) {
             ),
         },
         "/api/search" => {
-            let params = parse_query(query_str);
             let address = params
                 .get("address")
                 .map(|s| s.trim())
@@ -160,10 +186,24 @@ fn handle_request(request: Request, backend: &Backend) {
                 }
             };
 
-            respond_result(
-                request,
-                backend.search(address, sigungu_code, limit, &filters, only_2027),
-            );
+            let result = if ["month", "budae", "startDate", "serviceField"]
+                .iter()
+                .any(|k| params.contains_key(*k))
+            {
+                service::SearchOpts::parse(&params).and_then(|opts| {
+                    backend.search_with_opts(
+                        address,
+                        sigungu_code,
+                        limit,
+                        &filters,
+                        only_2027,
+                        &opts,
+                    )
+                })
+            } else {
+                backend.search(address, sigungu_code, limit, &filters, only_2027)
+            };
+            respond_result(request, result);
         }
         _ => respond_json(request, 404, &json!({ "error": "Not found" })),
     }
@@ -175,6 +215,59 @@ fn respond_result<T: serde::Serialize>(request: Request, result: Result<T, Searc
         Err(SearchError::BadRequest(msg)) => respond_json(request, 400, &json!({ "error": msg })),
         Err(SearchError::Upstream(msg)) => respond_json(request, 502, &json!({ "error": msg })),
     }
+}
+
+pub(crate) fn parse_request_params(
+    request: &mut Request,
+    query_str: &str,
+) -> Result<HashMap<String, String>, String> {
+    let mut params = parse_query(query_str);
+    if request.method() == &Method::Post {
+        merge_json_body(&mut params, request.as_reader())?;
+    }
+    Ok(params)
+}
+
+fn merge_json_body(params: &mut HashMap<String, String>, reader: impl Read) -> Result<(), String> {
+    use serde_json::Value;
+    let mut bytes = Vec::new();
+    reader
+        .take(32769)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "요청 본문을 읽을 수 없습니다.")?;
+    if bytes.len() > 32768 {
+        return Err("요청 본문이 너무 큽니다.".into());
+    }
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let object: serde_json::Map<String, Value> =
+        serde_json::from_slice(&bytes).map_err(|_| "JSON 객체가 필요합니다.")?;
+    for (key, value) in object {
+        let text = match value {
+            Value::Null => continue,
+            Value::String(s) => s,
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Array(values) => {
+                let mut parts = Vec::new();
+                for value in values {
+                    match value {
+                        Value::String(s) if s.is_empty() => (),
+                        Value::String(s) => parts.push(s),
+                        Value::Number(n) => parts.push(n.to_string()),
+                        _ => return Err("문자열 또는 숫자 배열이 필요합니다.".into()),
+                    }
+                }
+                parts.join(",")
+            }
+            _ => return Err("지원하지 않는 JSON 값입니다.".into()),
+        };
+        if !text.is_empty() {
+            params.insert(key, text);
+        }
+    }
+    Ok(())
 }
 
 fn parse_query(query: &str) -> HashMap<String, String> {
@@ -224,8 +317,32 @@ fn respond_json<T: serde::Serialize>(request: Request, status: u16, payload: &T)
     let body = serde_json::to_vec(payload)
         .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
     let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    resp.add_header(Header::from_bytes("Cache-Control", "no-store").unwrap());
     if let Ok(header) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
         resp.add_header(header);
     }
     let _ = request.respond(resp);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn json_params_override_query_and_bound_body() {
+        let mut p = parse_query("limit=10&month=4");
+        merge_json_body(
+            &mut p,
+            br#"{"limit":20,"only2027":true,"filters":["a","b",3],"month":null}"#.as_slice(),
+        )
+        .unwrap();
+        assert_eq!(
+            [&p["limit"], &p["only2027"], &p["filters"], &p["month"]].map(String::as_str),
+            ["20", "true", "a,b,3", "4"]
+        );
+        assert!(merge_json_body(&mut p, b"[]".as_slice()).is_err());
+        assert_eq!(
+            merge_json_body(&mut p, vec![32; 32769].as_slice()).unwrap_err(),
+            "요청 본문이 너무 큽니다."
+        );
+    }
 }
