@@ -1,9 +1,10 @@
 # gongikmap v2 (Rust)
 
-내 주소 기준으로 선택한 지역(광역 시·도 및 시·군·구)의 공익모아(사회복무요원) 기관 목록을 직선거리 순으로 정렬하고, 상위 N개 기관의 자동차·대중교통 소요시간을 조회하는 로컬 웹 앱입니다.
+내 주소 기준으로 선택한 지역(광역 시·도 및 시·군·구)의 공익모아(사회복무요원) 기관 목록을 직선거리 순으로 정렬하고, 상위 N개 기관의 자동차·대중교통 소요시간과 복무지별 경쟁률·스택 당첨 확률·역대 이력을 조회하는 로컬 웹 앱입니다.
 
-- **런타임**: Rust 단일 바이너리 (`tiny_http`, `ureq` + `rustls`, `serde`, `serde_json`)
-- **무상태(No Disk Cache)**: SQLite나 캐시 파일을 쓰지 않습니다. 프로세스 수명 동안 주소 지오코딩 결과만 인메모리 `HashMap`에 메모이즈합니다.
+- **런타임**: Rust 단일 바이너리 (`tiny_http`, `ureq` + `rustls`, `serde`, `serde_json`), 정적 자산 바이너리 내장(실행 위치 무관 실행 지원) 및 8-스레드 동시 요청 처리
+- **무상태(No Disk Cache)**: SQLite나 캐시 파일을 쓰지 않습니다. 프로세스 수명 동안 주소 지오코딩·지역 목록만 인메모리 `Mutex<HashMap>`/`Mutex<Option>`에 메모이즈합니다.
+- **기획·로드맵**: [docs/PLANNING_IDEAS.md](docs/PLANNING_IDEAS.md) 참고
 
 ## 실행 방법
 
@@ -24,7 +25,11 @@ cargo test
 ## API 엔드포인트
 
 ### `GET /`
-`web/index.html`, `web/app.js`, `web/style.css` 정적 파일을 제공합니다.
+`web/index.html`, `web/app.js`, `web/competition.js`, `web/style.css` 정적 파일을 제공합니다(로컬 파일이 있으면 우선 사용하고, 없으면 바이너리에 내장된 자산을 제공합니다). `GET /favicon.ico`는 `204`를 반환합니다.
+
+웹 UI는 두 개의 탭을 제공합니다:
+- **2027 티오 · 통근 조회**: 기준 주소와 필터 기준 직선거리·자동차·대중교통 소요시간 및 2027 티오 조회
+- **복무지 경쟁률 · 스택 분석**: 접수년도·회차별 1·2지망 경쟁률, 내 스택 기준 당첨 확률(`myStackOdds`), 기관 클릭 시 역대 경쟁률·복무분야 상세 모달 표시
 
 ### `GET /api/sigungus`
 전국 14개 관할청을 조회하여 광역 구분(`regions`)과 시·군·구 목록(`items`: `code`, `name`, `region`, `subName`)을 반환합니다.
@@ -61,9 +66,11 @@ curl -G --data-urlencode 'address=서울특별시 강남구 역삼동 736' 'http
   "origin": { "x": 127.034269, "y": 37.499643, "address": "서울 강남구 역삼동 736" },
   "items": [
     {
+      "institutionCode": 40002830,
       "name": "기관명",
       "type": "공공단체",
       "address": "서울특별시 강남구 ...",
+      "workplaceNote": "근무지 : ...",
       "phone": "02-...",
       "distanceM": 520,
       "car": { "minutes": 4.2, "km": 1.15 },
@@ -78,8 +85,32 @@ curl -G --data-urlencode 'address=서울특별시 강남구 역삼동 736' 'http
   "skipped": 2,
   "filteredOut": 11,
   "total": 13,
-  "only2027": true
+  "only2027": true,
+  "quota2027Known": true
 }
+```
+
+### `GET /api/competition`
+선택한 시·군·구와 접수년도·회차의 복무지별 경쟁률, 스택 분포(`first3..first0`, `second3..second0`), 내 스택 당첨 확률을 반환합니다.
+
+- `sigungu` (필수): 시·군·구 코드
+- `year` (선택, 기본 `2026`): `2021`~`2026` (접수년도, 예: `2026`은 2027 소집)
+- `round` (선택, 기본 `1`): `1`(재학생입영원) 또는 `2`(본인선택)
+- `filters` (선택, 쉼표 구분): `/api/search`와 동일한 공익 유형 제외 필터
+- `myStack` (선택): `0`, `1`, `2`, `3`(`3스택+`) 중 하나
+- `address` (선택): 기준 주소 입력 시 직선거리(`distanceM`) 계산 포함
+
+```sh
+curl 'http://127.0.0.1:8770/api/competition?sigungu=11680&year=2026&round=1&myStack=1'
+```
+
+### `GET /api/institution-history`
+기관 코드 기준 역대 경쟁률 및 연도별 복무분야 정원 계획을 반환합니다.
+
+- `code` (필수): 기관 코드 (예: `40002830`)
+
+```sh
+curl 'http://127.0.0.1:8770/api/institution-history?code=40002830'
 ```
 
 ## Kakao REST API 키 설정
