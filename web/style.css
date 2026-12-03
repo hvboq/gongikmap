@@ -629,3 +629,15 @@ body:not(.competition-active) .competition-only,
     white-space: normal;
   }
 }
+
+.calendar-controls { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: .6rem 1rem; align-items: center; }
+.month-strip { display: flex; flex-wrap: wrap; gap: .35rem; width: 100%; }
+.month-chip, .slot-expand-btn { cursor: pointer; font: inherit; color: inherit; border: 1px solid #becbd6; border-radius: .5rem; padding: .35rem .55rem; background: white; }
+.month-chip[aria-pressed="true"] { color: white; background: #234c67; }
+.slot-expand-btn, td .secondary-action { display: block; margin-top: .3rem; }
+.slot-detail-list { text-align: left; padding-inline-start: 1rem; white-space: normal; }
+#unlocated-section { padding: 1rem; }
+#unlocated-items article { padding: .75rem 0; border-top: 1px solid #dce3e9; }
+#unlocated-items p { margin: .4rem 0; }
+#comp-months .month-chip { background-image: linear-gradient(to top, #5088b42b var(--month-bar, 0%), transparent var(--month-bar, 0%)); }
+.calendar-controls select { padding: .4rem; border: 1px solid var(--border); border-radius: .4rem; color: var(--text); background: var(--card); }

@@ -5,8 +5,9 @@ use std::ops::RangeInclusive;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::service::{
-    clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by, parallel_map,
-    round_1dp, Backend, ProfileFilter, RawInstitution, SearchError,
+    all_fields, clean_geocode_address, date_month, extract_restrictions, haversine_m,
+    is_restricted_by, parallel_map, round_1dp, workplace_note, Backend, ProfileFilter,
+    RawInstitution, SearchError, SearchOpts, YearPlanEntry as YearPlan,
 };
 
 const MOB_URL: &str = "https://apiv2.gongikmoa.com/gov/mob";
@@ -23,6 +24,12 @@ struct RawSlot {
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Plan {
+    #[serde(default)]
+    pub(crate) seon_bok_mu_yn: String,
+    #[serde(default)]
+    pub(crate) budae: String,
+    #[serde(default)]
+    pub(crate) jeon_gong_applicants: u32,
     year: u32,
     round: u32,
     start_date: String,
@@ -42,6 +49,11 @@ struct Plan {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Slot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) workplace_note: Option<String>,
+    pub(crate) is_hq_address: bool,
+    #[serde(default)]
+    pub(crate) service_fields: Vec<String>,
     institution_code: u64,
     ins_name: String,
     ins_type: String,
@@ -121,7 +133,15 @@ impl RawSlot {
         .find(|(_, count)| *count > 0)
         .unwrap_or(("지원자 없음", 0));
         let vacancy = u64::from(plan.vacancy);
+        let note = institution
+            .address
+            .as_deref()
+            .and_then(workplace_note)
+            .map(str::to_owned);
         Slot {
+            is_hq_address: note.is_some(),
+            workplace_note: note,
+            service_fields: vec![],
             restrictions: extract_restrictions(&institution),
             institution_code: institution.institution_code,
             ins_name: institution.name,
@@ -158,6 +178,9 @@ struct Summary {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Competition {
+    pub(crate) fetched_at_ms: u64,
+    pub(crate) month_vacancy: [u64; 12],
+    pub(crate) available_service_fields: Vec<String>,
     total: usize,
     filtered_out: usize,
     summary: Summary,
@@ -193,6 +216,12 @@ fn analyze(raw: Vec<RawSlot>, filters: &[ProfileFilter], my_stack: Option<usize>
         .collect();
     let summary = summarize(&items, total);
     Competition {
+        fetched_at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        month_vacancy: [0; 12],
+        available_service_fields: vec![],
         total,
         filtered_out: summary.filtered_out,
         summary,
@@ -232,6 +261,8 @@ fn number(
 }
 
 struct Query<'a> {
+    opts: SearchOpts,
+    seon_bok_mu: Option<&'a str>,
     sigungu: u32,
     year: u32,
     round: u32,
@@ -243,6 +274,16 @@ struct Query<'a> {
 impl<'a> Query<'a> {
     fn parse(params: &'a Params) -> Result<Self, SearchError> {
         Ok(Self {
+            opts: SearchOpts::parse(params)?,
+            seon_bok_mu: match params.get("seonBokMu").map(String::as_str) {
+                None | Some("all") => None,
+                Some(s @ ("Y" | "N")) => Some(s),
+                _ => {
+                    return Err(SearchError::BadRequest(
+                        "선복무 값이 올바르지 않습니다.".into(),
+                    ))
+                }
+            },
             sigungu: number(params, "sigungu", 1..=u32::MAX)?
                 .ok_or_else(|| SearchError::BadRequest("시·군·구 코드가 필요합니다.".into()))?,
             year: number(params, "year", 2021..=2026)?.unwrap_or(2026),
@@ -260,6 +301,43 @@ impl<'a> Query<'a> {
     }
 }
 
+fn filter_calendar(
+    report: &mut Competition,
+    q: &Query,
+    fetch_fields: impl FnOnce(&[u64]) -> HashMap<u64, Vec<String>>,
+) {
+    report.items.retain(|s| {
+        let budae = s.plan.budae.trim();
+        q.opts.budae.matches((!budae.is_empty()).then_some(budae))
+            && q.seon_bok_mu.is_none_or(|v| v == s.plan.seon_bok_mu_yn)
+    });
+    let fields = fetch_fields(
+        &report
+            .items
+            .iter()
+            .map(|s| s.institution_code)
+            .collect::<Vec<_>>(),
+    );
+    report.available_service_fields = all_fields(&fields);
+    report.items.retain_mut(|s| {
+        s.service_fields = fields.get(&s.institution_code).cloned().unwrap_or_default();
+        if q.opts
+            .service_field
+            .as_ref()
+            .is_some_and(|f| !s.service_fields.contains(f))
+        {
+            return false;
+        }
+        let month = date_month(&s.plan.start_date);
+        if let Some(m) = month {
+            report.month_vacancy[(m - 1) as usize] += u64::from(s.plan.vacancy);
+        }
+        q.opts.month.is_none() || q.opts.month == month
+    });
+    report.summary = summarize(&report.items, report.total);
+    report.filtered_out = report.summary.filtered_out;
+}
+
 pub(crate) fn competition(backend: &Backend, params: &Params) -> Result<Competition, SearchError> {
     let q = Query::parse(params)?;
     let records = fetch_rows(
@@ -270,9 +348,12 @@ pub(crate) fn competition(backend: &Backend, params: &Params) -> Result<Competit
         ),
     )?;
     let mut result = analyze(records, &q.filters, q.my_stack);
+    filter_calendar(&mut result, &q, |codes| {
+        backend.fetch_service_fields_for_codes(codes)
+    });
     if let Some(address) = q.address.filter(|_| !result.items.is_empty()) {
         let origin = backend
-            .geocode(address)
+            .geocode_origin(address)
             .map_err(|e| SearchError::Upstream(format!("기준 주소 조회 실패: {e}")))?
             .ok_or_else(|| {
                 SearchError::BadRequest(
@@ -310,19 +391,19 @@ fn attach_distances(
         parallel_map(needed.into_iter().collect(), |addr| (addr, distance(addr)))
             .into_iter()
             .collect();
+    let notes: HashMap<_, _> = institutions
+        .iter()
+        .filter_map(|i| Some((i.institution_code, workplace_note(i.address.as_deref()?)?)))
+        .collect();
     for item in items {
+        if let Some(note) = notes.get(&item.institution_code) {
+            item.workplace_note = Some((*note).to_owned());
+            item.is_hq_address = true;
+        }
         item.distance_m = addresses
             .get(&item.institution_code)
             .and_then(|addr| distances[addr]);
     }
-}
-
-#[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct YearPlan {
-    year: u32,
-    vacancy: u32,
-    service_field_name: String,
 }
 
 #[derive(Serialize)]
@@ -372,7 +453,7 @@ pub(crate) fn history(backend: &Backend, params: &Params) -> Result<History, Sea
         .filter(|&c| c > 0)
         .ok_or_else(|| SearchError::BadRequest("유효한 기관 코드가 필요합니다.".into()))?;
     let records = fetch_rows(backend, &format!("plans/{code}"))?;
-    let year_plans = fetch_rows(backend, &format!("year-plans/{code}")).unwrap_or_default();
+    let year_plans = backend.fetch_year_plans_cached(code).unwrap_or_default();
     Ok(history_report(records, year_plans))
 }
 
@@ -394,6 +475,45 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap()
+    }
+
+    #[test]
+    fn calendar_filters_and_separate_major_applicants() {
+        let params = parse_query("sigungu=1&budae=nonsan&seonBokMu=N&month=2&serviceField=field");
+        let q = Query::parse(&params).unwrap();
+        let mut matching = raw();
+        matching.plan.jeon_gong_applicants = 99;
+        let mut feb = raw();
+        feb.plan.start_date = "2027-02-01".into();
+        feb.plan.jeon_gong_applicants = 99;
+        let mut y = raw();
+        y.plan.seon_bok_mu_yn = "Y".into();
+        let mut other = raw();
+        other.plan.budae = "other".into();
+        let mut r = analyze(vec![matching, feb, y, other], &[], Some(0));
+        filter_calendar(&mut r, &q, |_| {
+            HashMap::from([(30000556, vec!["field".into()])])
+        });
+        assert_eq!(r.month_vacancy[..2], [1, 1]);
+        assert_eq!(r.items.len(), 1);
+        let j = serde_json::to_value(&r).unwrap();
+        assert!(r.fetched_at_ms > 0);
+        for (k, v) in [
+            ("seonBokMuYn", json!("N")),
+            ("budae", json!("육군훈련소")),
+            ("jeonGongApplicants", json!(99)),
+            ("firstChoiceApplicants", json!(181)),
+            ("secondChoiceApplicants", json!(91)),
+            ("firstChoiceRate", json!(181.0)),
+        ] {
+            assert_eq!(j["items"][0][k], v);
+        }
+        for invalid in ["month=0", "month=13", "budae=invalid", "seonBokMu=X"] {
+            assert!(matches!(
+                Query::parse(&parse_query(&format!("sigungu=1&{invalid}"))),
+                Err(SearchError::BadRequest(_))
+            ));
+        }
     }
 
     #[test]
