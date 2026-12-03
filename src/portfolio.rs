@@ -246,10 +246,6 @@ fn commutes<'a>(
     .collect()
 }
 
-fn address(p: &Params) -> Option<&str> {
-    p.get("address").map(|s| s.trim()).filter(|s| !s.is_empty())
-}
-
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct Record {
@@ -315,7 +311,7 @@ fn evidence(records: &[Record], query: &Query) -> Vec<YearEvidence> {
             .map(u64::from)
             .sum();
         e.slot_count += 1;
-        e.total_vacancy += u64::from(r.vacancy);
+        e.total_vacancy = e.total_vacancy.saturating_add(u64::from(r.vacancy));
         e.total_first_choice += u64::from(r.first_choice_applicants);
         e.total_second_choice += u64::from(r.second_choice_applicants);
         e.higher_stack_applicants += higher;
@@ -370,7 +366,10 @@ impl PortfolioCandidate {
             .cloned()
             .collect();
         let years = evidence(records, q);
-        let seats = years.iter().map(|e| e.total_vacancy).sum();
+        let seats = years
+            .iter()
+            .map(|e| e.total_vacancy)
+            .fold(0, u64::saturating_add);
         let first_rate = ratio(years.iter().map(|e| e.total_first_choice).sum(), seats);
         let same_rate = ratio(years.iter().map(|e| e.same_stack_applicants).sum(), seats);
         let cleared_ratio = ratio(
@@ -403,7 +402,10 @@ impl PortfolioCandidate {
         }
         Self {
             inst,
-            matching_quota_2027: matching_slots.iter().map(|s| s.vacancy).sum(),
+            matching_quota_2027: matching_slots
+                .iter()
+                .map(|s| s.vacancy)
+                .fold(0, u32::saturating_add),
             month_matched: !matching_slots.is_empty(),
             matching_slots_2027: matching_slots,
             total_quota_2027: quota,
@@ -564,6 +566,7 @@ pub(crate) struct Portfolio {
 
 pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
     let q = Query::parse(p)?;
+    let origin_address = crate::service::optional_address(p, "address")?;
     let regions = parallel_map(q.districts.clone(), |d| openings(backend, d))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
@@ -619,7 +622,6 @@ pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
             candidates.push(candidate);
         }
     }
-    let origin_address = address(p);
     let origin = origin_address.and_then(|s| backend.geocode_origin(s).ok().flatten());
     if origin_address.is_some() {
         candidates.sort_by(|a, b| {
@@ -728,6 +730,7 @@ pub(crate) struct Comparison {
 
 pub(crate) fn compare(backend: &Backend, p: &Params) -> Result<Comparison> {
     let targets = targets(p)?;
+    let origin_address = crate::service::optional_address(p, "address")?;
     let requested: HashSet<_> = targets.iter().copied().collect();
     let districts: BTreeSet<_> = targets.iter().map(|t| t.0).collect();
     let regions = parallel_map(districts.into_iter().collect(), |d| {
@@ -786,7 +789,6 @@ pub(crate) fn compare(backend: &Backend, p: &Params) -> Result<Comparison> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let origin_address = address(p);
     let origin = origin_address.and_then(|s| backend.geocode_origin(s).ok().flatten());
     let routes = commutes(
         backend,
@@ -805,7 +807,11 @@ pub(crate) fn compare(backend: &Backend, p: &Params) -> Result<Comparison> {
         Ok(CompareItem {
             r#type: inst.inst_type.clone(),
             service_field_basis: "기관 연간 계획 기준",
-            quota_2027: inst.slots_2027.iter().map(|s| s.vacancy).sum(),
+            quota_2027: inst
+                .slots_2027
+                .iter()
+                .map(|s| s.vacancy)
+                .fold(0, u32::saturating_add),
             latest_round1: latest(&history, 1),
             latest_round2: latest(&history, 2),
             unfilled_history_count: history.iter().filter(|r| r.unfilled()).count(),

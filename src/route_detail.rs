@@ -10,10 +10,6 @@ use crate::service::{
     TRANSIT_REASON_UPSTREAM_ERROR,
 };
 
-pub(crate) fn car_url(origin: [f64; 2], dest: [f64; 2]) -> String {
-    format!("https://k-skill-proxy.nomadamas.org/v1/kakao-mobility/directions?origin={},{}&destination={},{}", origin[0], origin[1], dest[0], dest[1])
-}
-
 pub(crate) fn geocode_origin(
     backend: &Backend,
     address: &str,
@@ -122,8 +118,9 @@ pub(crate) fn parse_publictraffic_detail(
         fare: fare["value"]
             .as_i64()
             .or_else(|| fare["min"].as_i64())
-            .unwrap_or_default(),
-        transfers: p["transfers"].as_i64().unwrap_or_default(),
+            .unwrap_or_default()
+            .max(0),
+        transfers: p["transfers"].as_i64().unwrap_or_default().max(0),
     };
     let steps = list(&route["steps"])
         .iter()
@@ -248,7 +245,7 @@ fn parse_request(p: &HashMap<String, String>) -> Result<Request<'_>, SearchError
                 .ok_or_else(|| SearchError::BadRequest("유효한 시·군·구 코드가 필요합니다.".into()))
         })
         .transpose()?;
-    let inst_address = p.get("instAddress").map(|s| s.trim()).unwrap_or_default();
+    let inst_address = crate::service::optional_address(p, "instAddress")?.unwrap_or_default();
     if inst_address.is_empty() && (code.is_none() || sigungu.is_none()) {
         return Err(SearchError::BadRequest(
             "기관 주소 또는 시·군·구와 기관 코드가 필요합니다.".into(),
@@ -380,16 +377,15 @@ pub(crate) fn detail(
         let url = format!("https://dapi.kakao.com/v2/routing/publictraffic?start_x={}&start_y={}&end_x={dx}&end_y={dy}", pt.x, pt.y);
         (response.transit, response.transit_reason) = route_result(
             backend
-                .get_text_with_retry(&url, true)
+                .get_route_text(&url, true)
                 .and_then(|s| parse_publictraffic_detail(&s)),
         );
     } else {
         response.transit_reason = Some(TRANSIT_REASON_KEY_MISSING);
     }
+    let body = backend.fetch_car(pt.x, pt.y, dx, dy);
     (response.car, response.car_reason) = route_result(
-        backend
-            .get_text_with_retry(&car_url([pt.x, pt.y], [dx, dy]), false)
-            .and_then(|s| parse_car_detail(&s).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)),
+        body.and_then(|s| parse_car_detail(&s).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)),
     );
     Ok(response)
 }

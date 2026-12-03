@@ -159,7 +159,10 @@ pub(crate) struct Competition {
 }
 
 fn summarize(slots: &[Slot], total: usize) -> Summary {
-    let total_vacancy = slots.iter().map(|s| u64::from(s.plan.vacancy)).sum();
+    let total_vacancy = slots
+        .iter()
+        .map(|s| u64::from(s.plan.vacancy))
+        .fold(0, u64::saturating_add);
     let total_first_choice = slots
         .iter()
         .map(|s| u64::from(s.plan.first_choice_applicants))
@@ -264,10 +267,7 @@ impl<'a> Query<'a> {
             )
             .map_err(SearchError::BadRequest)?,
             my_stack: number(params, "myStack", 0..=3)?.map(|v| v as usize),
-            address: params
-                .get("address")
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty()),
+            address: crate::service::optional_address(params, "address")?,
         })
     }
 }
@@ -301,7 +301,8 @@ fn filter_calendar(
         }
         let month = date_month(&s.plan.start_date);
         if let Some(m) = month {
-            report.month_vacancy[(m - 1) as usize] += u64::from(s.plan.vacancy);
+            let total = &mut report.month_vacancy[(m - 1) as usize];
+            *total = total.saturating_add(u64::from(s.plan.vacancy));
         }
         q.opts.month.is_none() || q.opts.month == month
     });
@@ -701,6 +702,22 @@ mod tests {
                 "{query}"
             );
         }
+        let params = parse_query(&format!(
+            "sigungu=1&address={}",
+            "a".repeat(crate::service::MAX_ADDRESS_BYTES + 1)
+        ));
+        assert!(matches!(
+            Query::parse(&params),
+            Err(SearchError::BadRequest(_))
+        ));
+        let params = parse_query(&format!(
+            "sigungu=1&address={}",
+            "a".repeat(crate::service::MAX_ADDRESS_BYTES)
+        ));
+        assert_eq!(
+            Query::parse(&params).unwrap().address.map(str::len),
+            Some(crate::service::MAX_ADDRESS_BYTES)
+        );
         let params = parse_query("sigungu=11680&address=++");
         let q = Query::parse(&params).unwrap();
         assert_eq!(

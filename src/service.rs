@@ -14,12 +14,20 @@ const GONGIKMOA_INSTITUTIONS_URL: &str = "https://apiv2.gongikmoa.com/gov/instit
 const GONGIKMOA_NEXT_MOB_URL: &str = "https://apiv2.gongikmoa.com/gov/next-mob";
 const KAKAO_ADDRESS_URL: &str = "https://dapi.kakao.com/v2/local/search/address.json";
 const FALLBACK_GEOCODE_URL: &str = "https://k-skill-proxy.nomadamas.org/v1/kakao-local/geocode";
-const CAR_DIRECTIONS_URL: &str = "https://k-skill-proxy.nomadamas.org/v1/kakao-mobility/directions";
+const KAKAO_CAR_DIRECTIONS_URL: &str = "https://apis-navi.kakaomobility.com/v1/directions";
+const FALLBACK_CAR_DIRECTIONS_URL: &str =
+    "https://k-skill-proxy.nomadamas.org/v1/kakao-mobility/directions";
 const KAKAO_TRANSIT_URL: &str = "https://dapi.kakao.com/v2/routing/publictraffic";
 
 const INSTITUTION_PAGE_SIZE: u32 = 30;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const RETRY_BACKOFF: Duration = Duration::from_millis(150);
+const MAX_UPSTREAM_BODY_BYTES: u64 = 10 * 1024 * 1024;
+const MAX_UPSTREAM_PAGES: u32 = 100;
+const MAX_PAGINATED_ITEMS: usize = 10_000;
+const MAX_OFFICE_CODES: usize = 64;
+pub(crate) const MAX_ADDRESS_BYTES: usize = 256;
+const MAX_GEOCODE_CACHE_ENTRIES: usize = 4_096;
 
 pub const TRANSIT_REASON_KEY_MISSING: &str = "transit_key_missing";
 pub const TRANSIT_REASON_NO_ROUTE: &str = "no_route";
@@ -239,14 +247,15 @@ pub struct SearchOpts {
 }
 impl SearchOpts {
     fn filter_slots(&self, slots: &mut Vec<MobSlot2027>) -> [u32; 12] {
-        let mut months = [0; 12];
+        let mut months = [0u32; 12];
         slots.retain(|slot| {
             if !self.budae.matches(slot.budae.as_deref()) {
                 return false;
             }
             let month = date_month(&slot.start_date);
             if let Some(m) = month {
-                months[(m - 1) as usize] += slot.vacancy;
+                let total = &mut months[(m - 1) as usize];
+                *total = total.saturating_add(slot.vacancy);
             }
             (self.month.is_none() || self.month == month)
                 && self
@@ -545,15 +554,120 @@ pub struct Backend {
     sigungus_memo: Mutex<Option<SigungusResponse>>,
 }
 
-fn upstream_failure(e: &ureq::Error) -> (&'static str, bool) {
-    use ureq::Error::*;
-    match e {
-        StatusCode(401 | 403) => ("auth_error", false),
-        StatusCode(429) => ("rate_limited", false),
-        StatusCode(408 | 500 | 502 | 503 | 504) | Io(_) | Timeout(_) | ConnectionFailed => {
-            (TRANSIT_REASON_UPSTREAM_ERROR, true)
+fn sanitize_upstream_error(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::StatusCode(code) => format!("upstream status {code}"),
+        ureq::Error::Timeout(_) => "upstream request timed out".to_string(),
+        ureq::Error::BodyExceedsLimit(_) => "upstream response too large".to_string(),
+        ureq::Error::RequireHttpsOnly(_) => "upstream https required".to_string(),
+        ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => {
+            "upstream redirect rejected".to_string()
         }
-        _ => (TRANSIT_REASON_UPSTREAM_ERROR, false),
+        _ => "upstream request failed".to_string(),
+    }
+}
+
+fn is_retryable_ureq_error(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::StatusCode(500 | 502 | 503 | 504)
+            | ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectionFailed
+    )
+}
+
+fn route_error_reason(err: &ureq::Error) -> &'static str {
+    match err {
+        ureq::Error::StatusCode(401 | 403) => "auth_error",
+        ureq::Error::StatusCode(429) => "rate_limited",
+        _ => TRANSIT_REASON_UPSTREAM_ERROR,
+    }
+}
+
+pub(crate) fn validate_address(s: &str) -> Result<&str, String> {
+    if s.len() > MAX_ADDRESS_BYTES {
+        return Err(format!(
+            "주소는 최대 {MAX_ADDRESS_BYTES}바이트까지 입력할 수 있습니다."
+        ));
+    }
+    Ok(s.trim())
+}
+
+pub(crate) fn optional_address<'a>(
+    params: &'a HashMap<String, String>,
+    key: &str,
+) -> Result<Option<&'a str>, SearchError> {
+    Ok(params
+        .get(key)
+        .map(|s| validate_address(s))
+        .transpose()
+        .map_err(SearchError::BadRequest)?
+        .filter(|s| !s.is_empty()))
+}
+
+fn checked_total_pages(total_pages: u32) -> Result<u32, String> {
+    if total_pages > MAX_UPSTREAM_PAGES {
+        return Err(format!(
+            "upstream page count {total_pages} exceeds limit {MAX_UPSTREAM_PAGES}"
+        ));
+    }
+    Ok(total_pages.max(1))
+}
+
+fn check_item_limit(current: usize, incoming: usize) -> Result<(), String> {
+    if current.saturating_add(incoming) > MAX_PAGINATED_ITEMS {
+        return Err(format!(
+            "upstream item count exceeds limit {MAX_PAGINATED_ITEMS}"
+        ));
+    }
+    Ok(())
+}
+
+fn extract_office_codes(offices: GongikmoaOfficesPage) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let mut office_codes = Vec::new();
+    for item in offices.items {
+        let candidate = match item.code {
+            serde_json::Value::String(s) => s.trim().to_string(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if !((1..=16).contains(&candidate.len()) && candidate.bytes().all(|b| b.is_ascii_digit())) {
+            continue;
+        }
+        if seen.insert(candidate.clone()) {
+            if office_codes.len() >= MAX_OFFICE_CODES {
+                return Err(format!(
+                    "upstream office count exceeds limit {MAX_OFFICE_CODES}"
+                ));
+            }
+            office_codes.push(candidate);
+        }
+    }
+    if office_codes.is_empty() {
+        office_codes.push("2".to_string());
+    }
+    Ok(office_codes)
+}
+
+fn cache_geocode(
+    memo: &mut HashMap<String, (Instant, Option<GeocodedPoint>)>,
+    key: String,
+    value: Option<GeocodedPoint>,
+) {
+    // shortcut: fixed-size cache stops new entries when full, use an LRU if cache churn matters.
+    if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES && !memo.contains_key(&key) {
+        return;
+    }
+    memo.insert(key, (Instant::now(), value));
+}
+
+fn car_directions_target(has_kakao_key: bool) -> (&'static str, bool) {
+    if has_kakao_key {
+        (KAKAO_CAR_DIRECTIONS_URL, true)
+    } else {
+        (FALLBACK_CAR_DIRECTIONS_URL, false)
     }
 }
 
@@ -561,20 +675,28 @@ fn get_text_with_retry_agent(
     agent: &ureq::Agent,
     url: &str,
     kakao_key: Option<&str>,
-) -> Result<String, &'static str> {
+) -> Result<String, ureq::Error> {
     let fetch = || {
         let mut req = agent.get(url);
         if let Some(key) = kakao_key {
             req = req.header("Authorization", &format!("KakaoAK {key}"));
         }
-        req.call()?.into_body().read_to_string()
+        let mut response = req.call()?;
+        if !response.status().is_success() {
+            return Err(ureq::Error::StatusCode(response.status().as_u16()));
+        }
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_UPSTREAM_BODY_BYTES)
+            .read_to_string()
     };
     match fetch() {
-        Err(e) if upstream_failure(&e).1 => {
+        Err(e) if is_retryable_ureq_error(&e) => {
             thread::sleep(RETRY_BACKOFF);
-            fetch().map_err(|e| upstream_failure(&e).0)
+            fetch()
         }
-        result => result.map_err(|e| upstream_failure(&e).0),
+        result => result,
     }
 }
 
@@ -593,17 +715,21 @@ fn fetch_sigungus_for_office(
     office_code: &str,
 ) -> Result<Vec<SigunguItem>, String> {
     let first_url = format!("{GONGIKMOA_SIGUNGUS_URL}?officeCode={office_code}&pageNo=1");
-    let body = get_text_with_retry_agent(agent, &first_url, None)?;
+    let body = get_text_with_retry_agent(agent, &first_url, None)
+        .map_err(|e| sanitize_upstream_error(&e))?;
     let first: GongikmoaSigungusPage = serde_json::from_str(&body)
         .map_err(|e| format!("sigungus office {office_code} parse error: {e}"))?;
-    let total_pages = first.total_pages.max(1);
+    let total_pages = checked_total_pages(first.total_pages)?;
+    check_item_limit(0, first.items.len())?;
     let mut items = first.items;
 
     for page in 2..=total_pages {
         let url = format!("{GONGIKMOA_SIGUNGUS_URL}?officeCode={office_code}&pageNo={page}");
-        let page_body = get_text_with_retry_agent(agent, &url, None)?;
+        let page_body = get_text_with_retry_agent(agent, &url, None)
+            .map_err(|e| sanitize_upstream_error(&e))?;
         let parsed: GongikmoaSigungusPage = serde_json::from_str(&page_body)
             .map_err(|e| format!("sigungus office {office_code} page {page} parse error: {e}"))?;
+        check_item_limit(items.len(), parsed.items.len())?;
         items.extend(parsed.items);
     }
 
@@ -675,6 +801,9 @@ impl Backend {
     pub fn new(kakao_key: KakaoKey) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(UPSTREAM_TIMEOUT))
+            .https_only(true)
+            .proxy(None)
+            .max_redirects(0)
             .build();
         Self {
             year_plans_memo: Mutex::default(),
@@ -686,17 +815,31 @@ impl Backend {
         }
     }
 
-    pub(crate) fn get_text_with_retry(
-        &self,
-        url: &str,
-        kakao_auth: bool,
-    ) -> Result<String, &'static str> {
+    fn request_upstream(&self, url: &str, kakao_auth: bool) -> Result<String, ureq::Error> {
         let key = if kakao_auth {
             self.kakao_key.as_str()
         } else {
             None
         };
         get_text_with_retry_agent(&self.agent, url, key)
+    }
+
+    pub(crate) fn get_text_with_retry(
+        &self,
+        url: &str,
+        kakao_auth: bool,
+    ) -> Result<String, String> {
+        self.request_upstream(url, kakao_auth)
+            .map_err(|e| sanitize_upstream_error(&e))
+    }
+
+    pub(crate) fn get_route_text(
+        &self,
+        url: &str,
+        kakao_auth: bool,
+    ) -> Result<String, &'static str> {
+        self.request_upstream(url, kakao_auth)
+            .map_err(|e| route_error_reason(&e))
     }
 
     pub fn fetch_sigungus(&self) -> Result<SigungusResponse, String> {
@@ -708,25 +851,7 @@ impl Backend {
         let offices: GongikmoaOfficesPage =
             serde_json::from_str(&offices_body).map_err(|e| format!("offices parse error: {e}"))?;
 
-        let mut office_codes: Vec<String> = offices
-            .items
-            .into_iter()
-            .filter_map(|o| match o.code {
-                serde_json::Value::String(s) => {
-                    let t = s.trim().to_string();
-                    if t.is_empty() {
-                        None
-                    } else {
-                        Some(t)
-                    }
-                }
-                serde_json::Value::Number(n) => Some(n.to_string()),
-                _ => None,
-            })
-            .collect();
-        if office_codes.is_empty() {
-            office_codes.push("2".to_string());
-        }
+        let office_codes = extract_office_codes(offices)?;
 
         let results = parallel_map(office_codes, |code| {
             fetch_sigungus_for_office(&self.agent, &code)
@@ -740,6 +865,7 @@ impl Backend {
                 if !seen_codes.insert(item.code) {
                     continue;
                 }
+                check_item_limit(items.len(), 1)?;
                 let (region, sub_name) = split_region_and_sigungu(&item.name);
                 item.region = region;
                 item.sub_name = sub_name;
@@ -777,7 +903,8 @@ impl Backend {
         let body = self.get_text_with_retry(&first_url, false)?;
         let first: GongikmoaInstitutionsPage =
             serde_json::from_str(&body).map_err(|e| format!("institutions parse error: {e}"))?;
-        let total_pages = first.total_pages.max(1);
+        let total_pages = checked_total_pages(first.total_pages)?;
+        check_item_limit(0, first.items.len())?;
         let mut items = first.items;
 
         for page in 2..=total_pages {
@@ -789,6 +916,7 @@ impl Backend {
                 .map_err(|e| format!("institutions page {page} fetch failed: {e}"))?;
             let parsed: GongikmoaInstitutionsPage = serde_json::from_str(&body)
                 .map_err(|e| format!("institutions page {page} parse failed: {e}"))?;
+            check_item_limit(items.len(), parsed.items.len())?;
             items.extend(parsed.items);
         }
 
@@ -802,7 +930,7 @@ impl Backend {
     }
 
     pub fn geocode(&self, query: &str) -> Result<Option<GeocodedPoint>, String> {
-        let trimmed = query.trim();
+        let trimmed = validate_address(query)?;
         if trimmed.is_empty() {
             return Ok(None);
         }
@@ -810,11 +938,10 @@ impl Backend {
             return Ok(point);
         }
         let point = self.geocode_origin(trimmed)?;
-        insert_timed(
+        cache_geocode(
             &mut lock(&self.geocode_memo),
             trimmed.to_owned(),
             point.clone(),
-            4096,
         );
         Ok(point)
     }
@@ -853,7 +980,7 @@ impl Backend {
     }
 
     pub(crate) fn geocode_origin(&self, trimmed: &str) -> Result<Option<GeocodedPoint>, String> {
-        let encoded = percent_encode(trimmed);
+        let encoded = percent_encode(validate_address(trimmed)?);
         let (url, use_auth) = if self.has_kakao_key() {
             (format!("{KAKAO_ADDRESS_URL}?query={encoded}"), true)
         } else {
@@ -931,6 +1058,20 @@ impl Backend {
             .map(|(_, v)| v.clone())
     }
 
+    pub(crate) fn fetch_car(
+        &self,
+        ox: f64,
+        oy: f64,
+        dx: f64,
+        dy: f64,
+    ) -> Result<String, &'static str> {
+        let (endpoint, use_auth) = car_directions_target(self.has_kakao_key());
+        self.get_route_text(
+            &format!("{endpoint}?origin={ox},{oy}&destination={dx},{dy}"),
+            use_auth,
+        )
+    }
+
     pub(crate) fn fetch_car_cached(
         &self,
         ox: f64,
@@ -942,8 +1083,7 @@ impl Backend {
         if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
             return Ok(Some(route));
         }
-        let url = format!("{CAR_DIRECTIONS_URL}?origin={ox},{oy}&destination={dx},{dy}");
-        let body = self.get_text_with_retry(&url, false)?;
+        let body = self.fetch_car(ox, oy, dx, dy)?;
         let Some(route) = parse_car_response(&body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?
         else {
             return Ok(None);
@@ -992,7 +1132,7 @@ impl Backend {
             return (None, Some(TRANSIT_REASON_KEY_MISSING.to_string()));
         }
         let url = format!("{KAKAO_TRANSIT_URL}?start_x={ox}&start_y={oy}&end_x={dx}&end_y={dy}");
-        let body = match self.get_text_with_retry(&url, true) {
+        let body = match self.get_route_text(&url, true) {
             Ok(body) => body,
             Err(reason) => return (None, Some(reason.into())),
         };
@@ -1031,6 +1171,7 @@ impl Backend {
         only_2027: bool,
         opts: &SearchOpts,
     ) -> Result<SearchResponse, SearchError> {
+        let address = validate_address(address).map_err(SearchError::BadRequest)?;
         let origin = match self.geocode_origin(address) {
             Ok(Some(pt)) => pt,
             Ok(None) => {
@@ -1095,7 +1236,7 @@ impl Backend {
         } else {
             HashMap::new()
         };
-        let mut month_summary_2027 = [0; 12];
+        let mut month_summary_2027 = [0u32; 12];
         let eligible: Vec<_> = eligible
             .into_iter()
             .filter_map(|(inst, slots, months)| {
@@ -1107,9 +1248,9 @@ impl Backend {
                     return None;
                 }
                 for (total, count) in month_summary_2027.iter_mut().zip(months) {
-                    *total += count;
+                    *total = total.saturating_add(count);
                 }
-                let quota = slots.iter().map(|s| s.vacancy).sum();
+                let quota = slots.iter().map(|s| s.vacancy).fold(0, u32::saturating_add);
                 (!only_2027 || quota > 0).then_some((inst, quota, slots))
             })
             .collect();
@@ -1281,7 +1422,7 @@ pub fn aggregate_2027_mob(
         };
 
         if let Some(&idx) = index_by_key.get(&key) {
-            grouped[idx].1 += slot.vacancy;
+            grouped[idx].1 = grouped[idx].1.saturating_add(slot.vacancy);
             grouped[idx].2.push(mob_slot);
         } else {
             let idx = grouped.len();
@@ -1515,8 +1656,12 @@ pub fn parse_car_response(json_str: &str) -> Result<Option<CarRoute>, String> {
     let Some(summary) = &route.summary else {
         return Ok(None);
     };
-    if summary.duration < 0.0 || summary.distance < 0.0 {
-        return Err("잘못된 자동차 경로 값입니다.".into());
+    if !summary.duration.is_finite()
+        || summary.duration < 0.0
+        || !summary.distance.is_finite()
+        || summary.distance < 0.0
+    {
+        return Ok(None);
     }
     Ok(Some(CarRoute {
         minutes: round_1dp(summary.duration / 60.0),
@@ -1557,13 +1702,14 @@ pub fn parse_publictraffic_response(
         .fare
         .as_ref()
         .and_then(|f| f.value.or(f.min))
-        .unwrap_or(0);
+        .unwrap_or(0)
+        .max(0);
 
     Ok((
         Some(TransitRoute {
             minutes: round_1dp(best_secs / 60.0),
             fare,
-            transfers: props.transfers,
+            transfers: props.transfers.max(0),
             mode: props.route_type.clone(),
         }),
         None,
@@ -1849,6 +1995,19 @@ mod tests {
                 mode: "BUS".into(),
             }
         );
+
+        let negative = r#"{"status":"OK","routes":[{"properties":{"totalTime":600,"type":"SUBWAY","transfers":-3,"fare":{"value":-500}}}]}"#;
+        let (route, reason) = parse_publictraffic_response(negative).unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(
+            route.unwrap(),
+            TransitRoute {
+                minutes: 10.0,
+                transfers: 0,
+                fare: 0,
+                mode: "SUBWAY".into(),
+            }
+        );
     }
 
     #[test]
@@ -1900,14 +2059,32 @@ mod tests {
     #[test]
     fn routing_errors_separate_auth_quota_and_retryable_failures() {
         use ureq::Error::StatusCode;
-        assert_eq!(upstream_failure(&StatusCode(403)), ("auth_error", false));
-        assert_eq!(upstream_failure(&StatusCode(429)), ("rate_limited", false));
         assert_eq!(
-            upstream_failure(&StatusCode(404)),
+            (
+                route_error_reason(&StatusCode(403)),
+                is_retryable_ureq_error(&StatusCode(403))
+            ),
+            ("auth_error", false)
+        );
+        assert_eq!(
+            (
+                route_error_reason(&StatusCode(429)),
+                is_retryable_ureq_error(&StatusCode(429))
+            ),
+            ("rate_limited", false)
+        );
+        assert_eq!(
+            (
+                route_error_reason(&StatusCode(404)),
+                is_retryable_ureq_error(&StatusCode(404))
+            ),
             (TRANSIT_REASON_UPSTREAM_ERROR, false)
         );
         assert_eq!(
-            upstream_failure(&StatusCode(503)),
+            (
+                route_error_reason(&StatusCode(503)),
+                is_retryable_ureq_error(&StatusCode(503))
+            ),
             (TRANSIT_REASON_UPSTREAM_ERROR, true)
         );
         assert_eq!(
@@ -1944,6 +2121,13 @@ mod tests {
         let no_route =
             r#"{"routes": [{"result_code": 104, "result_msg": "출발지와 도착지가 5m 이내"}]}"#;
         assert!(parse_car_response(no_route).expect("valid json").is_none());
+
+        for bad in [
+            r#"{"routes":[{"result_code":0,"summary":{"distance":-100,"duration":60}}]}"#,
+            r#"{"routes":[{"result_code":0,"summary":{"distance":100,"duration":-60}}]}"#,
+        ] {
+            assert!(parse_car_response(bad).expect("valid json").is_none());
+        }
     }
 
     #[test]
@@ -2036,6 +2220,18 @@ mod tests {
         let (route, reason) = backend.fetch_transit(127.034269, 37.499643, 127.052143, 37.515911);
         assert!(route.is_none());
         assert_eq!(reason.as_deref(), Some(TRANSIT_REASON_KEY_MISSING));
+    }
+
+    #[test]
+    fn car_directions_avoids_the_third_party_proxy_when_a_key_is_present() {
+        assert_eq!(
+            car_directions_target(true),
+            (KAKAO_CAR_DIRECTIONS_URL, true)
+        );
+        assert_eq!(
+            car_directions_target(false),
+            (FALLBACK_CAR_DIRECTIONS_URL, false)
+        );
     }
 
     #[test]
@@ -2379,5 +2575,211 @@ mod tests {
             extract_sigungu_token("경기도 수원시 영통구 매탄로 100").as_deref(),
             Some("영통구")
         );
+    }
+
+    #[test]
+    fn pagination_limits_enforce_boundaries_without_network() {
+        assert_eq!(checked_total_pages(0).unwrap(), 1);
+        assert_eq!(checked_total_pages(1).unwrap(), 1);
+        assert_eq!(checked_total_pages(MAX_UPSTREAM_PAGES).unwrap(), 100);
+        assert!(checked_total_pages(MAX_UPSTREAM_PAGES + 1).is_err());
+        assert!(checked_total_pages(u32::MAX).is_err());
+
+        assert!(check_item_limit(0, MAX_PAGINATED_ITEMS).is_ok());
+        assert!(check_item_limit(MAX_PAGINATED_ITEMS - 1, 1).is_ok());
+        assert!(check_item_limit(MAX_PAGINATED_ITEMS, 1).is_err());
+        assert!(check_item_limit(usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn office_codes_validate_digits_deduplicate_and_enforce_cap() {
+        let mixed: GongikmoaOfficesPage = serde_json::from_str(
+            r#"{"items":[
+                {"code":"2&pageSize=999#"},
+                {"code":"2 bad"},
+                {"code":"-5"},
+                {"code":1.5},
+                {"code":"12345678901234567"},
+                {"code":" 2 "},
+                {"code":2},
+                {"code":"11"},
+                {"code":"1234567890123456"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            extract_office_codes(mixed).unwrap(),
+            vec!["2", "11", "1234567890123456"]
+        );
+
+        let all_invalid: GongikmoaOfficesPage =
+            serde_json::from_str(r#"{"items":[{"code":"2&foo=bar#"},{"code":""}]}"#).unwrap();
+        assert_eq!(extract_office_codes(all_invalid).unwrap(), vec!["2"]);
+
+        let mut at_cap: Vec<_> = (1..=MAX_OFFICE_CODES)
+            .map(|n| serde_json::json!({"code": n}))
+            .collect();
+        at_cap.push(serde_json::json!({"code": "1"}));
+        let page: GongikmoaOfficesPage =
+            serde_json::from_value(serde_json::json!({"items": at_cap})).unwrap();
+        assert_eq!(extract_office_codes(page).unwrap().len(), MAX_OFFICE_CODES);
+
+        let over_cap: Vec<_> = (1..=MAX_OFFICE_CODES + 1)
+            .map(|n| serde_json::json!({"code": n}))
+            .collect();
+        let page: GongikmoaOfficesPage =
+            serde_json::from_value(serde_json::json!({"items": over_cap})).unwrap();
+        assert!(extract_office_codes(page).is_err());
+    }
+
+    #[test]
+    fn address_length_and_geocode_cache_are_bounded() {
+        let backend = Backend::new(KakaoKey::from_option(None));
+        let too_long_utf8 = "가".repeat(86); // 258 UTF-8 bytes
+        assert!(too_long_utf8.len() > MAX_ADDRESS_BYTES);
+        assert!(matches!(
+            backend.search(&too_long_utf8, 11680, 10, &[], true),
+            Err(SearchError::BadRequest(_))
+        ));
+        assert!(backend.geocode(&too_long_utf8).is_err());
+
+        let mut memo = HashMap::new();
+        for i in 0..(MAX_GEOCODE_CACHE_ENTRIES + 50) {
+            cache_geocode(&mut memo, format!("addr-{i}"), None);
+        }
+        assert_eq!(memo.len(), MAX_GEOCODE_CACHE_ENTRIES);
+        assert!(memo.contains_key("addr-0"));
+        assert!(!memo.contains_key(&format!("addr-{MAX_GEOCODE_CACHE_ENTRIES}")));
+    }
+
+    #[test]
+    fn aggregate_2027_mob_saturates_vacancy_overflow() {
+        let make_slot = |vacancy| RawNextMobSlot {
+            sigungu: None,
+            start_date: "2027-01-14".to_string(),
+            vacancy,
+            budae: None,
+            institution: Some(RawInstitution {
+                institution_code: 40002830,
+                name: "강남구도시관리공단".to_string(),
+                ..Default::default()
+            }),
+        };
+        let grouped = aggregate_2027_mob(vec![make_slot(u32::MAX), make_slot(5)]);
+        assert_eq!(grouped.len(), 1);
+        assert_eq!(grouped[0].1, u32::MAX);
+    }
+
+    #[test]
+    fn upstream_agent_enforces_https_rejects_redirects_and_skips_4xx_retries() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Backend::new enforces https_only and zero redirects, and sanitizes errors without leaking the URL.
+        let backend = Backend::new(KakaoKey::from_option(None));
+        assert!(backend.agent.config().https_only());
+        assert!(backend.agent.config().proxy().is_none());
+        assert_eq!(backend.agent.config().max_redirects(), 0);
+        let err = backend
+            .get_text_with_retry("http://127.0.0.1:9/secret?query=my_home", false)
+            .unwrap_err();
+        assert_eq!(err, "upstream https required");
+        assert!(!err.contains("my_home"));
+        assert!(!err.contains("127.0.0.1"));
+
+        let bad_uri_err = sanitize_upstream_error(&ureq::Error::BadUri(
+            "https://example.com/?query=secret_addr".into(),
+        ));
+        assert_eq!(bad_uri_err, "upstream request failed");
+        assert!(!bad_uri_err.contains("secret_addr"));
+
+        // Redirects are rejected before reading body and never followed.
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let redirect_hits_srv = Arc::clone(&redirect_hits);
+        let redirect_handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = redirect_listener.accept() {
+                redirect_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/hit\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let test_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .proxy(None)
+            .max_redirects(0)
+            .build()
+            .into();
+        let err = get_text_with_retry_agent(&test_agent, &format!("http://{redirect_addr}/"), None)
+            .unwrap_err();
+        redirect_handle.join().unwrap();
+        if target_listener.accept().is_ok() {
+            target_hit.store(true, Ordering::SeqCst);
+        }
+        assert_eq!(sanitize_upstream_error(&err), "upstream status 302");
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 1);
+        assert!(!target_hit.load(Ordering::SeqCst));
+
+        // Deterministic 4xx is not retried; retryable 5xx retries once and succeeds.
+        let status_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let status_addr = status_listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let status_handle = thread::spawn(move || {
+            for response in [
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+            ] {
+                let (mut stream, _) = status_listener.accept().unwrap();
+                calls_srv.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+            let (mut stream, _) = status_listener.accept().unwrap();
+            let mut request = [0; 512];
+            let _ = stream.read(&mut request);
+            let size = MAX_UPSTREAM_BODY_BYTES + 1;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            let _ = std::io::copy(&mut std::io::repeat(b'a').take(size), &mut stream);
+        });
+
+        let err_404 =
+            get_text_with_retry_agent(&test_agent, &format!("http://{status_addr}/404"), None)
+                .unwrap_err();
+        assert_eq!(sanitize_upstream_error(&err_404), "upstream status 404");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let body =
+            get_text_with_retry_agent(&test_agent, &format!("http://{status_addr}/500"), None)
+                .unwrap();
+        let large =
+            get_text_with_retry_agent(&test_agent, &format!("http://{status_addr}/large"), None)
+                .unwrap_err();
+        assert_eq!(
+            sanitize_upstream_error(&large),
+            "upstream response too large"
+        );
+        status_handle.join().unwrap();
+        assert_eq!(body, "ok");
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

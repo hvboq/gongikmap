@@ -692,7 +692,7 @@ dialog::backdrop { background: rgba(15, 23, 42, .54); }
 #unlocated-section { padding: 1rem; }
 #unlocated-items article { padding: .75rem 0; border-top: 1px solid #dce3e9; }
 #unlocated-items p { margin: .4rem 0; }
-#comp-months .month-chip { background-image: linear-gradient(to top, #5088b42b var(--month-bar, 0%), transparent var(--month-bar, 0%)); }
+#comp-months progress { display: block; width: 100%; height: .25rem; margin-top: .25rem; accent-color: var(--primary); }
 .calendar-controls select { padding: .4rem; border: 1px solid var(--border); border-radius: .4rem; color: var(--text); background: var(--card); }
 .header-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 10px; }
 .portfolio-form, .portfolio-candidate, .portfolio-pair, .custom-pair { padding: 16px; }

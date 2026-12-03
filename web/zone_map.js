@@ -211,6 +211,10 @@
     if (!dialog.open) dialog.showModal();
     try {
       const fields = Object.fromEntries(Object.entries(params).filter(([, v]) => v != null && v !== ""));
+      // Published addresses can include lengthy assignment notes. Look these up by institution code.
+      if (fields.code && fields.sigungu && new TextEncoder().encode(fields.instAddress || "").length > 256) {
+        delete fields.instAddress;
+      }
       const data = await post("/api/route-detail", fields, req.signal);
       if (!req.signal.aborted) detailView(data, host);
     } catch (err) { if (!req.signal.aborted) host.textContent = err.message; }

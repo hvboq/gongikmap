@@ -15,10 +15,7 @@ const SECONDARY_BUDGET: usize = 24;
 type Params = HashMap<String, String>;
 
 pub(crate) fn required_address(params: &Params) -> Result<&str, SearchError> {
-    params
-        .get("address")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
+    crate::service::optional_address(params, "address")?
         .ok_or_else(|| SearchError::BadRequest("출발지 주소가 필요합니다.".into()))
 }
 
@@ -182,7 +179,7 @@ fn eligible(
 ) -> (Vec<ZoneItem>, [u32; 12]) {
     let mut items: Vec<ZoneItem> = Vec::new();
     let mut seen = HashMap::<u64, usize>::new();
-    let mut months = [0; 12];
+    let mut months = [0u32; 12];
     for (d, rows) in districts {
         for (inst, _, slots) in aggregate_2027_mob(rows) {
             if q.filters.iter().any(|&f| is_restricted_by(&inst, f)) {
@@ -204,7 +201,8 @@ fn eligible(
                     .and_then(|m| m.parse::<u32>().ok())
                     .filter(|m| (1..=12).contains(m));
                 if let Some(m) = month {
-                    months[(m - 1) as usize] += slot.vacancy;
+                    let total = &mut months[(m - 1) as usize];
+                    *total = total.saturating_add(slot.vacancy);
                 }
                 if q.month.is_some() && q.month != month {
                     continue;
@@ -243,7 +241,10 @@ fn eligible(
                     idx
                 });
             let item = &mut items[idx];
-            item.quota_2027 += matches.iter().map(|s| s.slot.vacancy).sum::<u32>();
+            item.quota_2027 = matches
+                .iter()
+                .map(|s| s.slot.vacancy)
+                .fold(item.quota_2027, u32::saturating_add);
             item.slots_2027.extend(matches);
         }
     }

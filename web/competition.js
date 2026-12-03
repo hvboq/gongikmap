@@ -39,8 +39,11 @@
         const button = element("button", label, "month-chip");
         button.type = "button";
         if (i && totals.length && prefix === "comp") {
-          const height = 100 * totals[i - 1] / Math.max(1, ...totals);
-          button.style.setProperty("--month-bar", height + "%");
+          const bar = element("progress");
+          bar.max = Math.max(1, ...totals);
+          bar.value = totals[i - 1];
+          bar.setAttribute("aria-hidden", "true");
+          button.append(bar);
         }
         button.setAttribute("aria-pressed", String(month === value));
         button.onclick = () => {

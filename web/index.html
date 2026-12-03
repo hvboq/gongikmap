@@ -35,13 +35,14 @@
           <span class="competition-only hint" id="distance-hint">선택 입력 · 직선거리 계산에 사용</span>
           <input
             id="address-input"
+            maxlength="256"
             name="address"
             type="text"
             placeholder="예: 서울특별시 강남구 역삼동 736"
             autocomplete="off" aria-describedby="privacy-hint"
             required
           />
-          <small id="privacy-hint" class="hint">출발지는 카카오(키 미설정 시 지오코딩 프록시), 경로 좌표는 경로 제공처에 전송됩니다. 출발지는 저장되지 않으며 가까운 역 주소도 사용할 수 있습니다.</small>
+          <small id="privacy-hint" class="hint">가까운 역 주소도 사용할 수 있습니다. 카카오 키가 없으면 입력한 주소와 자동차 출발·도착 좌표가 k-skill-proxy.nomadamas.org로 전송됩니다. 키가 있으면 카카오 공식 API로 전송됩니다.</small>
         </div>
 
         <div class="field field-region">
