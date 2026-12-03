@@ -2,7 +2,8 @@ mod service;
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::sync::Arc;
+use std::thread;
 
 use serde_json::json;
 use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
@@ -15,7 +16,7 @@ fn main() {
     let bind_addr = format!("{host}:{port}");
 
     let kakao_key = KakaoKey::load();
-    let mut backend = Backend::new(kakao_key);
+    let backend = Arc::new(Backend::new(kakao_key));
 
     let server = Server::http(&bind_addr).unwrap_or_else(|e| {
         eprintln!("failed to bind {bind_addr}: {e}");
@@ -23,12 +24,21 @@ fn main() {
     });
     eprintln!("gongikmap listening on http://{bind_addr}");
 
-    for request in server.incoming_requests() {
-        handle_request(request, &mut backend);
-    }
+    let server = Arc::new(server);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            let server = Arc::clone(&server);
+            let backend = Arc::clone(&backend);
+            scope.spawn(move || {
+                while let Ok(request) = server.recv() {
+                    handle_request(request, &backend);
+                }
+            });
+        }
+    });
 }
 
-fn handle_request(request: Request, backend: &mut Backend) {
+fn handle_request(request: Request, backend: &Backend) {
     if *request.method() != Method::Get {
         respond_json(request, 405, &json!({ "error": "Method not allowed" }));
         return;
@@ -41,13 +51,27 @@ fn handle_request(request: Request, backend: &mut Backend) {
     };
 
     match path {
-        "/" | "/index.html" => serve_static(request, "web/index.html", "text/html; charset=utf-8"),
+        "/" | "/index.html" => serve_static(
+            request,
+            "web/index.html",
+            include_bytes!("../web/index.html"),
+            "text/html; charset=utf-8",
+        ),
         "/app.js" => serve_static(
             request,
             "web/app.js",
+            include_bytes!("../web/app.js"),
             "application/javascript; charset=utf-8",
         ),
-        "/style.css" => serve_static(request, "web/style.css", "text/css; charset=utf-8"),
+        "/style.css" => serve_static(
+            request,
+            "web/style.css",
+            include_bytes!("../web/style.css"),
+            "text/css; charset=utf-8",
+        ),
+        "/favicon.ico" => {
+            let _ = request.respond(Response::empty(204));
+        }
         "/api/sigungus" => match backend.fetch_sigungus() {
             Ok(resp) => respond_json(request, 200, &resp),
             Err(e) => respond_json(
@@ -163,17 +187,19 @@ fn parse_query(query: &str) -> HashMap<String, String> {
     map
 }
 
-fn serve_static(request: Request, file_path: &str, content_type: &str) {
-    match fs::read(Path::new(file_path)) {
-        Ok(bytes) => {
-            let mut resp = Response::from_data(bytes).with_status_code(StatusCode(200));
-            if let Ok(header) = Header::from_bytes("Content-Type", content_type) {
-                resp.add_header(header);
-            }
-            let _ = request.respond(resp);
+fn serve_static(request: Request, file_path: &str, embedded: &[u8], content_type: &str) {
+    let bytes = match fs::read(file_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => embedded.to_vec(),
+        Err(_) => {
+            return respond_json(request, 500, &json!({ "error": "Static file read failed" }))
         }
-        Err(_) => respond_json(request, 404, &json!({ "error": "Static file not found" })),
+    };
+    let mut resp = Response::from_data(bytes);
+    if let Ok(header) = Header::from_bytes("Content-Type", content_type) {
+        resp.add_header(header);
     }
+    let _ = request.respond(resp);
 }
 
 fn respond_json<T: serde::Serialize>(request: Request, status: u16, payload: &T) {

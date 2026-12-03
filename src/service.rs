@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
@@ -370,8 +371,8 @@ struct PublicTrafficFare {
 pub struct Backend {
     agent: ureq::Agent,
     kakao_key: KakaoKey,
-    geocode_memo: HashMap<String, Option<GeocodedPoint>>,
-    sigungus_memo: Option<SigungusResponse>,
+    geocode_memo: Mutex<HashMap<String, Option<GeocodedPoint>>>,
+    sigungus_memo: Mutex<Option<SigungusResponse>>,
 }
 
 fn get_text_with_retry_agent(
@@ -461,6 +462,28 @@ fn region_sort_rank(region: &str) -> usize {
     }
 }
 
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Join contiguous batches in input order so equal-distance candidates keep their rank.
+fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let batch_size = items.len().div_ceil(6).max(1);
+    thread::scope(|scope| {
+        let mut workers = Vec::new();
+        let mut items = items.into_iter();
+        while items.len() > 0 {
+            let batch: Vec<_> = items.by_ref().take(batch_size).collect();
+            let f = &f;
+            workers.push(scope.spawn(move || batch.into_iter().map(f).collect::<Vec<_>>()));
+        }
+        workers
+            .into_iter()
+            .flat_map(|w| w.join().expect("search worker panicked"))
+            .collect()
+    })
+}
+
 impl Backend {
     pub fn new(kakao_key: KakaoKey) -> Self {
         let config = ureq::Agent::config_builder()
@@ -469,8 +492,8 @@ impl Backend {
         Self {
             agent: config.into(),
             kakao_key,
-            geocode_memo: HashMap::new(),
-            sigungus_memo: None,
+            geocode_memo: Mutex::default(),
+            sigungus_memo: Mutex::default(),
         }
     }
 
@@ -483,8 +506,8 @@ impl Backend {
         get_text_with_retry_agent(&self.agent, url, key)
     }
 
-    pub fn fetch_sigungus(&mut self) -> Result<SigungusResponse, String> {
-        if let Some(cached) = &self.sigungus_memo {
+    pub fn fetch_sigungus(&self) -> Result<SigungusResponse, String> {
+        if let Some(cached) = lock(&self.sigungus_memo).as_ref() {
             return Ok(cached.clone());
         }
 
@@ -560,7 +583,7 @@ impl Backend {
         }
 
         let resp = SigungusResponse { regions, items };
-        self.sigungus_memo = Some(resp.clone());
+        *lock(&self.sigungus_memo) = Some(resp.clone());
         Ok(resp)
     }
 
@@ -598,12 +621,12 @@ impl Backend {
         serde_json::from_str(&body).map_err(|e| format!("next-mob parse error: {e}"))
     }
 
-    pub fn geocode(&mut self, query: &str) -> Result<Option<GeocodedPoint>, String> {
+    pub fn geocode(&self, query: &str) -> Result<Option<GeocodedPoint>, String> {
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Ok(None);
         }
-        if let Some(cached) = self.geocode_memo.get(trimmed) {
+        if let Some(cached) = lock(&self.geocode_memo).get(trimmed) {
             return Ok(cached.clone());
         }
 
@@ -616,9 +639,16 @@ impl Backend {
 
         let body = self.get_text_with_retry(&url, use_auth)?;
         let parsed = parse_kakao_address_response(&body, trimmed)?;
-        self.geocode_memo
-            .insert(trimmed.to_string(), parsed.clone());
+        lock(&self.geocode_memo).insert(trimmed.to_string(), parsed.clone());
         Ok(parsed)
+    }
+
+    fn missing_addresses<'a>(&self, addresses: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+        let memo = lock(&self.geocode_memo);
+        let mut seen = HashSet::new();
+        addresses
+            .filter(|&addr| !addr.is_empty() && !memo.contains_key(addr) && seen.insert(addr))
+            .collect()
     }
 
     fn fetch_car(&self, ox: f64, oy: f64, dx: f64, dy: f64) -> Option<CarRoute> {
@@ -650,7 +680,7 @@ impl Backend {
     }
 
     pub fn search(
-        &mut self,
+        &self,
         address: &str,
         sigungu_code: u32,
         limit: usize,
@@ -709,6 +739,13 @@ impl Backend {
             }
         }
 
+        let missing = self.missing_addresses(eligible.iter().map(|(inst, _, _)| {
+            clean_geocode_address(inst.address.as_deref().unwrap_or_default())
+        }));
+        parallel_map(missing, |address| {
+            let _ = self.geocode(address);
+        });
+
         let mut candidates: Vec<(RawInstitution, u32, Vec<MobSlot2027>, GeocodedPoint, i64)> =
             Vec::new();
         let mut skipped = 0usize;
@@ -716,43 +753,39 @@ impl Backend {
         for (inst, quota_2027, slots_2027) in eligible {
             let raw_addr = inst.address.as_deref().unwrap_or("").trim();
             let geo_addr = clean_geocode_address(raw_addr);
-            if geo_addr.is_empty() {
+            let point = lock(&self.geocode_memo).get(geo_addr).cloned().flatten();
+            if let Some(pt) = point {
+                let dist = haversine_m(origin.y, origin.x, pt.y, pt.x).round() as i64;
+                candidates.push((inst, quota_2027, slots_2027, pt, dist));
+            } else {
                 skipped += 1;
-                continue;
-            }
-            match self.geocode(geo_addr) {
-                Ok(Some(pt)) => {
-                    let dist = haversine_m(origin.y, origin.x, pt.y, pt.x).round() as i64;
-                    candidates.push((inst, quota_2027, slots_2027, pt, dist));
-                }
-                Ok(None) | Err(_) => {
-                    skipped += 1;
-                }
             }
         }
 
         candidates.sort_by_key(|(_, _, _, _, dist)| *dist);
         candidates.truncate(limit);
 
-        let mut items = Vec::with_capacity(candidates.len());
-        for (inst, quota_2027, slots_2027, pt, distance_m) in candidates {
-            let car = self.fetch_car(origin.x, origin.y, pt.x, pt.y);
-            let (transit, transit_reason) = self.fetch_transit(origin.x, origin.y, pt.x, pt.y);
-            let restrictions = extract_restrictions(&inst);
-            items.push(SearchItem {
-                name: inst.name,
-                r#type: inst.inst_type,
-                address: inst.address.unwrap_or_default(),
-                phone: inst.phone_number.filter(|p| !p.trim().is_empty()),
-                distance_m,
-                car,
-                transit,
-                transit_reason,
-                restrictions,
-                quota_2027,
-                slots_2027,
-            });
-        }
+        let items = parallel_map(
+            candidates,
+            |(inst, quota_2027, slots_2027, pt, distance_m)| {
+                let car = self.fetch_car(origin.x, origin.y, pt.x, pt.y);
+                let (transit, transit_reason) = self.fetch_transit(origin.x, origin.y, pt.x, pt.y);
+                let restrictions = extract_restrictions(&inst);
+                SearchItem {
+                    name: inst.name,
+                    r#type: inst.inst_type,
+                    address: inst.address.unwrap_or_default(),
+                    phone: inst.phone_number.filter(|p| !p.trim().is_empty()),
+                    distance_m,
+                    car,
+                    transit,
+                    transit_reason,
+                    restrictions,
+                    quota_2027,
+                    slots_2027,
+                }
+            },
+        );
 
         Ok(SearchResponse {
             origin,
@@ -1149,6 +1182,64 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_geocoding_only_requests_distinct_nonempty_cache_misses() {
+        let backend = Backend::new(KakaoKey::from_option(None));
+        lock(&backend.geocode_memo).insert("no result".into(), None);
+        let addresses = ["", "no result", "first", "first, * note", "second", "first"];
+        let missing = backend.missing_addresses(addresses.into_iter().map(clean_geocode_address));
+        assert_eq!(missing, ["first", "second"]);
+    }
+
+    #[test]
+    fn concurrent_workers_share_and_recover_memos() {
+        let backend = Backend::new(KakaoKey::from_option(None));
+        thread::scope(|s| {
+            assert!(s
+                .spawn(|| {
+                    let _geo = lock(&backend.geocode_memo);
+                    let mut districts = lock(&backend.sigungus_memo);
+                    *districts = Some(SigungusResponse {
+                        regions: vec!["서울".into()],
+                        items: vec![],
+                    });
+                    panic!("poison both locks");
+                })
+                .join()
+                .is_err());
+        });
+        let names: Vec<_> = (0..19).map(|i| i.to_string()).collect();
+        let resolved = parallel_map(names.clone(), |name| {
+            let point = GeocodedPoint {
+                x: 127.0,
+                y: 37.0,
+                address: name.clone(),
+            };
+            lock(&backend.geocode_memo).insert(name.clone(), Some(point));
+            assert_eq!(backend.fetch_sigungus().unwrap().regions, ["서울"]);
+            backend.geocode(&name).unwrap().unwrap().address
+        });
+        assert_eq!(resolved, names);
+        assert_eq!(lock(&backend.geocode_memo).len(), names.len());
+    }
+
+    #[test]
+    fn transit_ignores_invalid_times_and_preserves_bus_mode_at_zero_minutes() {
+        let fixture = r#"{"status":"OK","routes":[{},{"properties":{"totalTime":-1}},
+            {"properties":{"totalTime":0,"type":"BUS","fare":{"min":1200}}}]}"#;
+        let (route, reason) = parse_publictraffic_response(fixture).unwrap();
+        assert_eq!(reason, None);
+        assert_eq!(
+            route.unwrap(),
+            TransitRoute {
+                minutes: 0.0,
+                transfers: 0,
+                fare: 1200,
+                mode: "BUS".into(),
+            }
+        );
+    }
 
     #[test]
     fn address_json_hit() {

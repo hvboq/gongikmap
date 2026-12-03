@@ -8,6 +8,8 @@
   var limitSelect = document.getElementById("limit-select");
   var searchBtn = document.getElementById("search-btn");
   var allSigungus = [];
+  var searchController = null;
+  var searchSequence = 0;
   var only2027Input = document.getElementById("only-2027-input");
   var filterCheckboxes = Array.prototype.slice.call(
     form.querySelectorAll('input[name="filter"]')
@@ -84,7 +86,7 @@
   }
 
   function setLoading(isLoading) {
-    searchBtn.disabled = isLoading || sigunguSelect.disabled;
+    searchBtn.disabled = sigunguSelect.disabled;
     searchBtn.textContent = isLoading ? "검색 중..." : "검색";
     if (isLoading) {
       loadingSection.classList.remove("hidden");
@@ -214,15 +216,17 @@
       td.appendChild(main);
 
       var parts = [];
+      switch (item.transit.mode) {
+        case "BUS": parts.push("버스"); break;
+        case "SUBWAY": parts.push("지하철"); break;
+        case "BUS_AND_SUBWAY": parts.push("버스+지하철"); break;
+      }
       var fareText = formatWon(item.transit.fare);
       if (fareText) {
         parts.push(fareText);
       }
       if (typeof item.transit.transfers === "number") {
         parts.push("환승 " + item.transit.transfers + "회");
-      }
-      if (typeof item.transit.walkM === "number" && item.transit.walkM > 0) {
-        parts.push("도보 " + item.transit.walkM + "m");
       }
       if (parts.length > 0) {
         var sub = document.createElement("span");
@@ -296,15 +300,6 @@
     if (typeof data.skipped === "number" && data.skipped > 0) {
       statParts.push("좌표 미확인 제외 " + data.skipped + "개");
     }
-    if (data.cached) {
-      statParts.push(
-        "캐시 적중(좌표 " +
-          (data.cached.geocodeHits || 0) +
-          ", 경로 " +
-          (data.cached.routeHits || 0) +
-          ")"
-      );
-    }
     summaryStats.textContent = statParts.join(" · ");
     summarySection.classList.remove("hidden");
 
@@ -337,19 +332,6 @@
         nameWrap.appendChild(restrictEl);
       }
 
-      var metaBits = [];
-      if (typeof item.averageStack3y === "number") {
-        metaBits.push("3년 평균 스택 " + item.averageStack3y);
-      }
-      if (typeof item.quotaMain3y === "number") {
-        metaBits.push("본인선택 " + item.quotaMain3y + "명");
-      }
-      if (metaBits.length > 0) {
-        var metaEl = document.createElement("span");
-        metaEl.className = "inst-meta";
-        metaEl.textContent = metaBits.join(" · ");
-        nameWrap.appendChild(metaEl);
-      }
       nameTd.appendChild(nameWrap);
       tr.appendChild(nameTd);
 
@@ -510,6 +492,12 @@
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
+    var sequence = ++searchSequence;
+    if (searchController) {
+      searchController.abort();
+      searchController = null;
+      setLoading(false);
+    }
     clearError();
 
     var address = addressInput.value.trim();
@@ -527,6 +515,7 @@
       return;
     }
 
+    searchController = new AbortController();
     setLoading(true);
     var url =
       "/api/search?address=" +
@@ -543,13 +532,14 @@
       url += "&filters=" + encodeURIComponent(selectedFilters.join(","));
     }
 
-    fetch(url)
+    fetch(url, { signal: searchController.signal })
       .then(function (resp) {
         return resp.json().then(function (body) {
           return { ok: resp.ok, status: resp.status, body: body };
         });
       })
       .then(function (res) {
+        if (sequence !== searchSequence) return;
         if (!res.ok) {
           throw new Error(
             (res.body && res.body.error) ||
@@ -559,9 +549,12 @@
         renderResults(res.body);
       })
       .catch(function (err) {
+        if (sequence !== searchSequence || err.name === "AbortError") return;
         showError(err.message || "검색 중 오류가 발생했습니다.");
       })
       .finally(function () {
+        if (sequence !== searchSequence) return;
+        searchController = null;
         setLoading(false);
       });
   });
