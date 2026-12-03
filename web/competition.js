@@ -3,7 +3,8 @@
 
   const byId = (id) => document.getElementById(id);
   const form = byId("search-form");
-  const tabs = [byId("commute-tab"), byId("competition-tab")];
+  const tabs = [...document.querySelectorAll('.view-tabs [role="tab"]')];
+  const district = byId("sigungu-select");
   const panel = byId("competition-panel");
   const address = byId("address-input");
   const year = byId("comp-year");
@@ -89,38 +90,33 @@
     return body;
   }
 
-  function selectTab(tab) {
-    const active = tab === tabs[1];
-    tabs.forEach((button) => {
-      button.setAttribute("aria-selected", String(button === tab));
-      button.tabIndex = button === tab ? 0 : -1;
-    });
-    panel.hidden = !active;
-    byId("commute-panel").hidden = active;
-    document.body.classList.toggle("competition-active", active);
-    address.required = !active;
-    if (active) {
-      address.setAttribute("aria-describedby", "distance-hint privacy-hint");
-      loadCompetition();
-    } else {
-      address.setAttribute("aria-describedby", "privacy-hint");
+  function selectTabById(tabId) {
+    const tab = tabs.find(b => b.id === tabId);
+    if (!tab) return;
+    for (const b of tabs) {
+      const active = b === tab;
+      b.setAttribute("aria-selected", String(active));
+      b.tabIndex = active ? 0 : -1;
+      byId(b.getAttribute("aria-controls")).hidden = !active;
+      document.body.classList.toggle(b.id.replace("-tab", "-active"), active);
     }
+    const hints = {"competition-tab": "distance-hint", "zone-tab": "zone-address-hint", "portfolio-tab": "portfolio-address-hint"};
+    address.required = tabId === "commute-tab" || tabId === "zone-tab";
+    address.setAttribute("aria-describedby", ["privacy-hint", hints[tabId]].filter(Boolean).join(" "));
+    if (tabId === "competition-tab") loadCompetition();
+    if (tabId === "zone-tab") window.gongikZoneMap.onSelect();
+    if (tabId === "portfolio-tab") window.gongikPortfolio.onSelect();
   }
-
+  window.gongikTabs = { selectTabById };
   tabs.forEach((tab, i) => {
-    tab.addEventListener("click", () => selectTab(tab));
-    tab.addEventListener("keydown", (event) => {
-      let next;
-      switch (event.key) {
-        case "Home": next = tabs[0]; break;
-        case "End": next = tabs[1]; break;
-        case "ArrowLeft":
-        case "ArrowRight": next = tabs[1 - i]; break;
-        default: return;
-      }
+    tab.addEventListener("click", () => selectTabById(tab.id));
+    tab.addEventListener("keydown", event => {
+      const next = {Home: 0, End: tabs.length - 1, ArrowLeft: (i + tabs.length - 1) % tabs.length,
+        ArrowRight: (i + 1) % tabs.length}[event.key];
+      if (next == null) return;
       event.preventDefault();
-      next.focus();
-      selectTab(next);
+      tabs[next].focus();
+      selectTabById(tabs[next].id);
     });
   });
 
@@ -153,7 +149,7 @@
       const data = await getJSON("/api/competition", request.signal, Object.fromEntries(params));
       if (request.signal.aborted) return;
       report = data;
-      sort.querySelector('[value="odds"]').disabled = !params.has("myStack");
+      sort.querySelector('[value="stack"]').disabled = !params.has("myStack");
       sort.querySelector('[value="distance"]').disabled = !params.has("address");
       if (sort.selectedOptions[0].disabled) sort.value = "low";
       calendar.render(data.monthVacancy, data.availableServiceFields);
@@ -181,7 +177,7 @@
     }
   });
   form.addEventListener("change", (event) => {
-    if (event.target === stack) sort.value = stack.value === "" ? "low" : "odds";
+    if (event.target === stack) sort.value = stack.value === "" ? "low" : "stack";
     loadCompetition();
   });
 
@@ -257,7 +253,7 @@
   function compare(a, b) {
     const dateOrder = a.startDate.localeCompare(b.startDate) || a.insName.localeCompare(b.insName, "ko");
     if (sort.value === "date") return dateOrder;
-    if (sort.value === "odds") return b.myStackOdds.winProbPct - a.myStackOdds.winProbPct || dateOrder;
+    if (sort.value === "stack") return a.myStackCounts.same - b.myStackCounts.same || dateOrder;
     if (sort.value === "distance") return (a.distanceM ?? Infinity) - (b.distanceM ?? Infinity) || dateOrder;
     if (!a.vacancy || !b.vacancy) return Number(!a.vacancy) - Number(!b.vacancy) || dateOrder;
     const rateOrder = a.firstChoiceApplicants / a.vacancy - b.firstChoiceApplicants / b.vacancy;
@@ -284,7 +280,25 @@
     button.addEventListener("click", () => openHistory(code, button));
     return button;
   }
-  window.competition = { institutionButton, calendarControls, fieldPills };
+  function getState() {
+    const {month, budae, serviceField} = calendar.values();
+    return {year: year.value, round: round.value, month, budae, field: serviceField, seonBokMu: byId("comp-seon").value};
+  }
+  function applyPublicState(state) {
+    for (const [control, value] of [[year,state.year], [round,state.round], [byId("comp-seon"),state.seonBokMu]]) {
+      if ([...control.options].some(o => o.value === value)) control.value = value;
+    }
+    calendar.apply({...state, serviceField: state.field});
+  }
+  function visibleItems() {
+    const needle = search.value.trim().toLocaleLowerCase();
+    return (report?.items || []).filter(s => s.insName.toLocaleLowerCase().includes(needle)).sort(compare);
+  }
+  function exportCsvData() {
+    return {filename: "소집일별-경쟁률.csv", headers: ["기관 코드","기관명","소집일","부대","정원","1지망 지원","2지망 지원","전공자 (별도)"],
+      rows: visibleItems().map(i => [i.institutionCode,i.insName,i.startDate,i.budae,i.vacancy,i.firstChoiceApplicants,i.secondChoiceApplicants,i.jeonGongApplicants])};
+  }
+  window.competition = { institutionButton, calendarControls, fieldPills, getState, applyPublicState, exportCsvData };
 
   function cell(label, ...parts) {
     const td = element("td");
@@ -303,12 +317,11 @@
 
   function renderRows() {
     if (!report) return;
-    const needle = search.value.trim().toLocaleLowerCase();
-    const items = report.items.filter((s) => s.insName.toLocaleLowerCase().includes(needle)).sort(compare);
+    const items = visibleItems();
     const request = new URLSearchParams(queryKey);
-    const showOdds = request.has("myStack");
+    const showStack = request.has("myStack");
     const showDistance = request.has("address");
-    byId("comp-count").textContent = items.length + "개 소집일" + (showOdds && items.length ? " · 당첨 확률은 본인이 1지망으로 추가 지원할 때의 스택 기준 추정치입니다." : "");
+    byId("comp-count").textContent = items.length + "개 소집일";
     byId("comp-table").hidden = !items.length;
     byId("comp-empty").hidden = !!items.length;
     if (!items.length) {
@@ -317,8 +330,8 @@
     }
     const stacks = "1지망 원천분류 3 / 2 / 1 / 0스택";
     const labels = ["기관명", "소집일", "정원", "1지망 경쟁률", stacks];
-    if (showOdds) labels.push("내 스택 당첨 확률");
-    if (second.checked) labels.push("2지망 경쟁률", "2지망 3+ / 2 / 1 / 0스택");
+    if (showStack) labels.push("내 스택 지원 현황");
+    if (second.checked) labels.push("2지망 경쟁률", "2지망 3 / 2 / 1 / 0스택");
     if (showDistance) labels.push("직선거리");
     headingRow(byId("comp-head"), labels);
     const body = document.createDocumentFragment();
@@ -332,19 +345,18 @@
       const commute = element("button", "통근·경로 확인", "secondary-action");
       commute.type = "button";
       commute.onclick = () => {
-        if (address.value.trim() && window.gongikZoneMap?.openRouteDetail) {
-          window.gongikZoneMap.openRouteDetail(item);
+        if (address.value.trim()) {
+          window.gongikZoneMap.openRouteDetail({address: address.value.trim(), sigungu: Number(district.value),
+            code: item.institutionCode, name: item.name || item.insName, instAddress: item.address, workplaceNote: item.workplaceNote});
           return;
         }
-        selectTab(tabs[0]);
-        if (address.value.trim()) window.gongikCommute.refresh();
-        else {
-          byId("error-banner").textContent = "통근 경로를 확인하려면 출발지를 입력해 주세요.";
-          byId("error-banner").classList.remove("hidden");
-          address.focus();
-        }
+        window.gongikTabs.selectTabById("commute-tab");
+        byId("error-banner").textContent = "통근 경로를 확인하려면 출발지를 입력해 주세요.";
+        byId("error-banner").classList.remove("hidden");
+        address.focus();
       };
-      name.append(commute);
+      name.append(commute, window.gongikPortfolio.bookmarkButton({institutionCode: item.institutionCode,
+        sigunguCode: Number(request.get("sigungu")), name: item.insName, type: item.insType}));
       if (item.restrictions.length) name.append(element("span", "제한 · " + item.restrictions.join(", "), "inst-meta restrict-meta"));
       const first = element("div");
       first.append(rateBadge(item, "first"), element("small", item.firstChoiceApplicants + "명 지원", "sub-detail"));
@@ -353,18 +365,14 @@
         item.maxStackLabel + (item.vacancy && item.maxStackLabel !== "지원자 없음" ? " · " + rateText(item.maxStackRate) : ""), "sub-detail"));
       row.append(cell(labels[0], name), cell(labels[1], element("time", item.startDate)),
         cell(labels[2], element("span", item.vacancy + "명")), cell(labels[3], first), cell(stacks, stackCell));
-      if (showOdds) {
-        const odds = item.myStackOdds;
-        const colors = { safe: "odds-safe", favorable: "odds-safe", contended: "odds-contended", reach: "rate-high", impossible: "rate-high" };
-        const badge = element("span", odds.label, "rate-badge " + colors[odds.tier]);
-        const detail = element("div");
-        detail.append(badge, element("small", "잔여 " + odds.remainingSeats + "석 · 같은 스택 " + (odds.same + 1) + "명(본인 포함)", "sub-detail"));
-        row.append(cell("내 스택 당첨 확률", detail));
+      if (showStack) {
+        const counts = item.myStackCounts;
+        row.append(cell("내 스택 지원 현황", element("span", "같은 스택 " + counts.same + "명 · 상위 스택 " + counts.higher + "명")));
       }
       if (second.checked) {
         const details = element("div");
         details.append(rateBadge(item, "second"), element("small", item.secondChoiceApplicants + "명 지원", "sub-detail"));
-        row.append(cell("2지망 경쟁률", details), cell("2지망 3+ / 2 / 1 / 0스택", breakdown(item, "second")));
+        row.append(cell("2지망 경쟁률", details), cell("2지망 3 / 2 / 1 / 0스택", breakdown(item, "second")));
       }
       if (showDistance) {
         const m = item.distanceM;

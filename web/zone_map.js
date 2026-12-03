@@ -20,7 +20,7 @@
   }
   const distance = (m) => m == null ? "미확인" : m < 1000 ? m + " m" : (m / 1000).toFixed(1) + " km";
   const modeText = { WALKING: "도보", SUBWAY: "지하철", BUS: "버스", BUS_AND_SUBWAY: "버스·지하철", CAR: "자동차" };
-  const reasons = { no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
+  const reasons = { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
   async function post(path, params, signal) {
     const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params), cache: "no-store", signal });
     const data = await res.json();
@@ -257,56 +257,22 @@
     }, true);
   }
   let zoneRequest;
+  let lastZone;
   function routeText(i, mode) {
     const r = i[mode];
     if (!r) return reasons[i.reason || i[mode + "Reason"]] || "상세에서 조회";
     return mode === "car" ? "자동차 " + r.minutes + "분 · " + r.km + " km" :
       (modeText[r.mode] || "대중교통") + " " + r.minutes + "분 · 환승 " + r.transfers + "회 · " + r.fare.toLocaleString() + "원";
   }
-  const bookmarkKey = "gongikZoneBookmarks";
-  function bookmarked() {
-    try { const v = JSON.parse(localStorage.getItem(bookmarkKey) || "[]"); return Array.isArray(v) ? v : []; }
-    catch { return []; }
-  }
-  function hook(name, detail) {
-    return document.dispatchEvent(new CustomEvent("gongik:" + name, { detail, cancelable: true }));
-  }
   function itemActions(i, address) {
     const actions = el("div", null, "zone-actions");
     if (i.point) actions.append(button("경로·지도 상세", () => openRouteDetail({ address, sigungu: i.sigunguCode, code: i.institutionCode || undefined, name: i.name, instAddress: i.address, workplaceNote: i.workplaceNote })));
     if (!i.institutionCode) return actions;
-    const ref = { code: i.institutionCode, sigungu: i.sigunguCode, name: i.name };
-    const star = button("관심 기관", () => {
-      if (!hook("bookmark", ref)) return;
-      const saved = bookmarked();
-      const had = saved.some((s) => s.code === ref.code);
-      try {
-        localStorage.setItem(bookmarkKey, JSON.stringify(had ? saved.filter((s) => s.code !== ref.code) : [...saved, ref]));
-        star.setAttribute("aria-pressed", String(!had));
-      } catch { id("zone-status").textContent = "이 브라우저에서 관심 기관을 저장할 수 없습니다."; }
-    });
-    star.setAttribute("aria-pressed", String(bookmarked().some((s) => s.code === ref.code)));
-    actions.append(star, button("모집 이력", async () => {
-      if (!hook("history", ref)) return;
-      const dlg = id("institution-history"), content = id("history-content");
-      id("history-title").textContent = ref.name + " · 모집 이력";
-      content.textContent = "모집 이력을 조회하고 있습니다…";
-      dlg.showModal();
-      const req = new AbortController();
-      dlg.addEventListener("close", () => req.abort(), { once: true });
-      try {
-        const res = await fetch("/api/institution-history?code=" + encodeURIComponent(ref.code), { signal: req.signal });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "모집 이력 조회 실패");
-        if (req.signal.aborted) return;
-        const list = el("ul");
-        for (const r of data.records) list.append(el("li", r.year + "년 " + r.round + "차 · " + r.startDate + " · 정원 " + r.vacancy + "명 · 1지망 " + r.firstChoiceApplicants + "명"));
-        content.replaceChildren(el("p", "모집 기록 " + data.records.length + "건"), list);
-      } catch (err) { if (!req.signal.aborted) content.textContent = err.message; }
-    }));
+    actions.append(window.gongikPortfolio.bookmarkButton(i), window.competition.institutionButton(i.institutionCode, i.name));
     return actions;
   }
   function renderZone(data, address) {
+    lastZone = data;
     const results = id("zone-results"), status = id("zone-status");
     const mode = data.mode, unknown = data.routeUnavailableItems.length + data.unlocatedItems.length;
     const summary = ["경로 확인 " + data.routeCheckedCount + "/" + data.candidateCount + "곳", data.maxMinutes + "분 이내 확정 " + data.withinCutoffItems.length + "곳", "시간 초과 " + data.overCutoffCount + "곳", "본청 기준 " + data.hqItems.length + "곳", "미확인/위치미정 " + unknown + "곳"];
@@ -364,6 +330,7 @@
     if (id("zone-month").value) params.month = Number(id("zone-month").value);
     const req = new AbortController();
     zoneRequest = req;
+    lastZone = null;
     id("zone-map").replaceChildren();
     id("zone-results").replaceChildren();
     status.textContent = "선택한 지역의 2027년 소집 계획과 경로를 확인하고 있습니다…";
@@ -372,54 +339,56 @@
       if (!req.signal.aborted) renderZone(data, params.address);
     } catch (err) { if (!req.signal.aborted) status.textContent = err.message; }
   }
-  let initialized = false;
-  function initZone() {
-    if (initialized) return;
-    initialized = true;
-    for (let m = 1; m <= 12; m++) id("zone-month").add(new Option(m + "월", String(m)));
-    const tab = id("zone-tab"), tabs = tab.parentElement, panel = id("zone-panel");
-    let seeded = false;
-    function seed() {
-      if (!panel.hidden && district.value && !seeded) { add(district.value); seeded = true; }
-      updateChips();
-    }
-    tabKeys(tabs);
-    tabs.addEventListener("click", (e) => {
-      const selected = e.target.closest('[role="tab"]');
-      if (!selected) return;
-      const active = selected === tab;
-      panel.hidden = !active;
-      document.body.classList.toggle("zone-active", active);
-      tab.setAttribute("aria-selected", String(active));
-      tab.tabIndex = active ? 0 : -1;
-      if (active) {
-        for (const other of [id("commute-tab"), id("competition-tab")]) {
-          other.setAttribute("aria-selected", "false"); other.tabIndex = -1;
-          id(other.getAttribute("aria-controls")).hidden = true;
-        }
-        document.body.classList.remove("competition-active");
-        id("address-input").required = true;
-        id("address-input").removeAttribute("aria-describedby");
-        seed();
-      }
-    });
-    district.addEventListener("change", seed);
-    id("zone-add").addEventListener("click", () => { add(district.value); updateChips(); });
-    id("zone-neighbors").addEventListener("click", () => {
+  let seeded = false;
+  function onSelect() {
+    if (!id("zone-panel").hidden && district.value && !seeded) {
       add(district.value);
-      const suggestions = neighbors[district.value] || [];
-      const inRegion = Array.from(district.options).map((o) => o.value).filter((v) => !districts.has(v));
-      for (const code of [...suggestions, ...inRegion]) add(code);
-      updateChips();
-    });
-    id("search-form").addEventListener("submit", (e) => {
-      if (panel.hidden) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      searchZone();
-    }, true);
+      seeded = true;
+    }
     updateChips();
   }
-  window.gongikZoneMap = { initZone, openRouteDetail };
-  initZone();
+  function getState() {
+    return {sigungus: [...districts.keys()].join(","), mode: id("zone-mode").value, maxMin: id("zone-minutes").value,
+      month: id("zone-month").value, budae: id("zone-budae").value, field: id("zone-field").value.trim()};
+  }
+  function applyPublicState(state, directory = []) {
+    const codes = (state.sigungus || "").split(",").filter(Boolean);
+    if (codes.length && codes.length <= 6 && codes.every(v => /^\d+$/.test(v) && Number(v) > 0 && Number(v) <= 4294967295)) {
+      seeded = true;
+      districts.clear();
+      for (const code of codes) districts.set(code, directory.find(d => String(d.code) === code)?.name || [...district.options].find(o => o.value === code)?.textContent || code);
+    }
+    for (const [key, suffix] of [["month","month"], ["mode","mode"], ["maxMin","minutes"], ["budae","budae"]]) {
+      const control = id("zone-" + suffix);
+      if ([...control.options].some(o => o.value === state[key])) control.value = state[key];
+    }
+    id("zone-field").value = state.field || "";
+    updateChips();
+  }
+  function exportCsvData() {
+    const headers = ["구분","시·군·구","기관 코드","기관명","기관유형","2027 티오","직선거리(m)","자동차(분)","대중교통(분)"];
+    const rows = [];
+    for (const [key,label] of [["withinCutoffItems","확정"], ["hqItems","본청"], ["routeUnavailableItems","경로 미확인"], ["unlocatedItems","위치 미확정"]]) {
+      for (const i of lastZone?.[key] || []) rows.push([label,i.sigunguName,i.institutionCode,i.name,i.type,i.quota2027,i.distanceM,i.car?.minutes,i.transit?.minutes]);
+    }
+    return {filename: "통합-통근권.csv", headers, rows};
+  }
+  for (let m = 1; m <= 12; m++) id("zone-month").add(new Option(m + "월", String(m)));
+  district.addEventListener("change", onSelect);
+  id("zone-add").addEventListener("click", () => { add(district.value); updateChips(); });
+  id("zone-neighbors").addEventListener("click", () => {
+    add(district.value);
+    const suggestions = neighbors[district.value] || [];
+    const inRegion = Array.from(district.options).map((o) => o.value).filter((v) => !districts.has(v));
+    for (const code of [...suggestions, ...inRegion]) add(code);
+    updateChips();
+  });
+  id("search-form").addEventListener("submit", (e) => {
+    if (id("zone-panel").hidden) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    searchZone();
+  }, true);
+  updateChips();
+  window.gongikZoneMap = { reasons, onSelect, openRouteDetail, getState, applyPublicState, exportCsvData };
 })();

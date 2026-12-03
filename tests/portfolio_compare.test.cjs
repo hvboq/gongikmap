@@ -31,3 +31,14 @@ test("share URLs start clean and serialize only allowed public state", () => {
   assert.equal(url.hash, "");
   assert.equal(url.pathname, "/map");
 });
+
+test("calendar and search settings survive public links on each tab", () => {
+  for (const state of [
+    {tab: "commute", limit: 30, only2027: false, startDate: "2027-03-18"},
+    {tab: "competition", month: 3, budae: "none", seonBokMu: "Y"},
+    {tab: "zone", sigungus: "11680,11650", mode: "car", maxMin: 60},
+  ]) {
+    const params = new URL(buildShareUrl({...state, myStack: 0, address: "private", filters: ["mental"]})).searchParams;
+    assert.deepEqual(Object.fromEntries(params), Object.fromEntries(Object.entries(state).map(([k,v]) => [k, String(v)])));
+  }
+});

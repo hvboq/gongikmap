@@ -1,135 +1,54 @@
-# gongikmap v2 (Rust)
+# 공익맵 v2
 
-내 주소 기준으로 선택한 지역(광역 시·도 및 시·군·구)의 공익모아(사회복무요원) 기관 목록을 직선거리 순으로 정렬하고, 상위 N개 기관의 자동차·대중교통 소요시간과 복무지별 경쟁률·스택 당첨 확률·역대 이력을 조회하는 로컬 웹 앱입니다.
+사회복무요원 복무기관의 2027년 공석, 통근 시간, 과거 모집 기록을 비교하는 로컬 웹 앱입니다. 네 탭에서 시·군·구와 관심 기관 비교함을 함께 사용합니다.
 
-- **런타임**: Rust 단일 바이너리 (`tiny_http`, `ureq` + `rustls`, `serde`, `serde_json`), 정적 자산 바이너리 내장(실행 위치 무관 실행 지원) 및 8-스레드 동시 요청 처리
-- **무상태(No Disk Cache)**: SQLite나 캐시 파일을 쓰지 않습니다. 프로세스 수명 동안 주소 지오코딩·지역 목록만 인메모리 `Mutex<HashMap>`/`Mutex<Option>`에 메모이즈합니다.
-- **기획·로드맵**: [docs/PLANNING_IDEAS.md](docs/PLANNING_IDEAS.md) 참고
+| 탭 | 조회 방법 |
+|---|---|
+| **2027 티오 · 통근 조회** | 집이나 가까운 역의 주소와 지역을 고릅니다. 직선거리 상위 10·20·30곳의 자동차·대중교통 시간, 월별 공석, 소집일, 훈련부대, 기관 연간 복무분야를 봅니다. 본청 거리에는 별도 배치 안내가 붙고 위치 미확정 기관도 공석 목록에 남습니다. |
+| **복무지 경쟁률 · 스택 분석** | 주소 없이 접수년도·회차별 공석과 1·2지망 지원 인원을 봅니다. 내 스택을 선택하면 같은 스택과 상위 스택의 실제 1지망 지원자 수가 표시됩니다. 월·부대·선복무·분야 필터, 기관명 검색, 모집 이력을 제공합니다. 전공자 인원은 별도 집계입니다. |
+| **통합 통근권 N분** | 최대 6개 시·군·구를 추가하고 출발지·교통수단·시간을 선택합니다. 확인한 경로의 실제 소요시간으로 정렬하며 본청·경로 미확인·위치 미확정 기관은 따로 봅니다. 확인한 경로 수와 전체 후보 수가 함께 표시됩니다. 경로 상세는 원천에서 제공한 도형과 구간만 그립니다. |
+| **1·2지망 포트폴리오** | 최대 5개 지역의 2027년 공석과 2024~2026년 같은 회차의 지원 현황을 비교합니다. 희망 월, 스택, 선택한 통근 조건에 따라 1·2지망 후보와 추천 조합을 보여줍니다. 각 후보에서 관측 연도·1지망 미달 이력·근거 부족 사유를 확인할 수 있습니다. |
 
-## 실행 방법
+관심 기관의 **☆ 찜**을 누르면 모든 탭에서 같은 기관이 표시됩니다. 비교함에는 최대 20곳을 저장할 수 있으며 공석·소집일·이력·통근을 나란히 봅니다. **조회 조건 링크 복사**는 현재 탭의 공개 조건을, 비교함의 **비교 링크 복사**는 비교할 기관 코드까지 복원합니다. 공유된 비교표에서 기관을 직접 찜할 수 있습니다. **현재 탭 CSV 저장**은 현재 결과를, 비교함의 CSV 버튼은 열린 비교표를 내려받습니다. CSV는 한글용 UTF-8 BOM, 따옴표·줄바꿈 이스케이프, 수식처럼 보이는 문자열의 중립화를 적용합니다.
+
+## 실행과 검증
 
 ```sh
 cargo run --release
 ```
 
-기본 주소는 `http://127.0.0.1:8770`입니다. (필요 시 `HOST`, `PORT` 환경변수로 변경 가능)
-
-## 테스트 실행
-
-네트워크를 사용하지 않는 오프라인 단위 테스트를 실행합니다.
+기본 접속 주소는 `http://127.0.0.1:8770`입니다. `HOST`와 `PORT`로 바인딩을 변경할 수 있습니다. `cargo build --release`로 만든 `target/release/gongikmap`은 단독으로 실행할 수 있습니다. HTML, JavaScript 4개, CSS를 내장하고 실행 디렉터리에 해당 `web/` 파일이 있으면 그 파일을 먼저 제공합니다. `/favicon.ico`는 204를 반환합니다.
 
 ```sh
 cargo test
+cargo clippy --all-targets -- -D warnings
+for script in web/*.js; do node --check "$script" || exit 1; done
+node --test tests/portfolio_compare.test.cjs
+cargo build --release
 ```
 
-## API 엔드포인트
+## 데이터와 개인정보
 
-### `GET /`
-`web/index.html`, `web/app.js`, `web/competition.js`, `web/style.css` 정적 파일을 제공합니다(로컬 파일이 있으면 우선 사용하고, 없으면 바이너리에 내장된 자산을 제공합니다). `GET /favicon.ico`는 `204`를 반환합니다.
+- 브라우저는 주소·프로필 제외 조건·스택을 POST 본문에 보냅니다. 서버는 요청 URL이나 본문을 로그에 남기지 않으며 JSON 응답에는 `Cache-Control: no-store`를 적용합니다. 브라우저 저장소에는 찜한 기관의 코드, 시·군·구 코드, 기관명, 유형만 저장합니다. 공유 URL은 공개 조건만 허용합니다.
+- 카카오 REST 키는 서버 환경변수 `KAKAO_REST_KEY` 또는 사용자 전용 `~/.config/gongikmap/secrets.env`에서 읽습니다. 키가 있으면 기준 주소를 카카오 지오코딩에, 대중교통 경로의 출도착 좌표를 카카오에 보냅니다. 키가 없으면 지오코딩은 프록시를 이용하고 대중교통에는 키 필요 상태가 표시됩니다. 자동차 경로 좌표는 경로 프록시로 전송됩니다. 지역·기관·모집 자료는 공익모아에서 읽습니다.
+- 개인 출발지 주소는 요청 단위로 처리합니다. 프로세스 메모리에서 지역 목록·공공기관 좌표·기관 연간 계획을 재사용하고, 좌표쌍별 경로 요약은 최대 15분간 재사용합니다. 서버 디스크 캐시는 없습니다. 사용자가 직접 저장한 CSV는 다운로드한 파일로 남습니다.
 
-웹 UI는 두 개의 탭을 제공합니다:
-- **2027 티오 · 통근 조회**: 기준 주소와 필터 기준 직선거리·자동차·대중교통 소요시간 및 2027 티오 조회
-- **복무지 경쟁률 · 스택 분석**: 접수년도·회차별 1·2지망 경쟁률, 내 스택 기준 당첨 확률(`myStackOdds`), 기관 클릭 시 역대 경쟁률·복무분야 상세 모달 표시
+## HTTP API
 
-### `GET /api/sigungus`
-전국 14개 관할청을 조회하여 광역 구분(`regions`)과 시·군·구 목록(`items`: `code`, `name`, `region`, `subName`)을 반환합니다.
+모든 API는 GET을 지원합니다. 아래에 POST도 표시한 경로는 JSON 객체와 URL 인코딩 폼 본문을 받습니다. 본문 크기 제한은 32 KiB입니다. 잘못된 JSON이나 입력은 400, 허용되지 않은 메서드는 405, 필수 원천 조회 실패는 502입니다. 주소·프로필·스택을 포함하는 조회에는 POST를 사용하세요.
 
-```sh
-curl 'http://127.0.0.1:8770/api/sigungus'
-```
+| 경로 | 메서드 | 입력과 결과 |
+|---|---|---|
+| `/api/sigungus` | GET | 전국 광역 구분과 시·군·구 목록 |
+| `/api/search` | GET, POST | 필수 `address, sigungu`. `limit`(10·20·30), `only2027`, `filters`, `month, startDate, budae, serviceField`로 거리·티오·일정을 조회합니다. `quota2027Known`으로 티오 조회 실패와 실제 0명을 구분합니다. |
+| `/api/competition` | GET, POST | 필수 `sigungu`. `year`(2021~2026), `round`(1·2), `month, budae, seonBokMu, serviceField, filters`, 선택 `address, myStack`. 소집일별 지망 경쟁률, 월별 공석과 스택 지원 인원을 반환합니다. |
+| `/api/institution-history` | GET | 필수 기관 `code`. 접수년도·회차·소집일별 과거 기록과 연도별 복무분야 정원 |
+| `/api/service-fields` | GET | `codes`에 쉼표로 구분한 기관 코드 1~80개. 기관별 분야와 전체 분야 목록 |
+| `/api/commute-zone` | GET, POST | 필수 `address, sigungus`(1~6곳). `mode`(transit·car), `maxMinutes`(15~120), `month, budae, serviceField, filters`. 실제 시간 기준 순위와 본청·미확인 목록 |
+| `/api/route-detail` | GET, POST | 필수 `address`와 목적지. 목적지는 `sigungu, code` 또는 `instAddress`로 지정합니다. 기관 핀, 교통수단별 시간·구간·제공된 경로 도형을 반환합니다. |
+| `/api/portfolio` | GET, POST | `sigungu` 또는 `sigungus`(1~5곳), 선택 `round, months, myStack, maxTransitMin, filters, address`. 후보별 근거와 지망 조합 |
+| `/api/compare` | GET, POST | 필수 `targets`(예: `11680:40002830`, 쉼표로 최대 20곳). 선택 `address`. 기관별 일정, 분야, 제한, 최근 회차와 통근 비교 |
 
-### `GET /api/search`
-내 주소와 시·군·구 코드를 받아 직선거리 상위 N개 기관의 거리·차량·대중교통 정보를 반환합니다.
+프로필 필터 이름은 `mental, spine, criminal, asthma, atopy, seizure, tattoo, no_welfare`입니다. 부대 조건은 `all, nonsan, other, none`, 선복무는 `all, Y, N`입니다. 복무분야는 기관 연간 계획을 기준으로 합니다. 화면의 `maxMin`은 공유 링크용 이름이며 API에서는 탭에 따라 `maxMinutes` 또는 `maxTransitMin`을 사용합니다.
 
-- `address` (필수): 기준 주소 (예: `서울특별시 강남구 역삼동 736`)
-- `sigungu` (필수): 자치구 코드 (예: `11680`)
-- `limit` (선택, 기본 `10`): `10`, `20`, `30` 중 하나
-- `only2027` (선택, 기본 `true`): `true`이면 2027년 본인선택 티오가 있는 기관만 조회(`/gov/next-mob`), `false`이면 자치구 전체 기관 조회
-- `filters` (선택, 쉼표 구분): 해당 배정 제한이 있는 기관을 제외할 공익 유형 목록
-  - `mental`: 정신과질환(정공) 제한 기관 제외
-  - `spine`: 허리·척추질환(허공) 제한 기관 제외
-  - `criminal`: 성범죄 및 수형·범죄경력(범공) 제한 기관 제외
-  - `asthma`: 기관지천식 제한 기관 제외
-  - `atopy`: 아토피피부염 제한 기관 제외
-  - `seizure`: 경련성질환 제한 기관 제외
-  - `tattoo`: 문신·자해 제한 기관 제외
-  - `no_welfare`: 사회복지시설 전체 제외
-
-```sh
-curl -G --data-urlencode 'address=서울특별시 강남구 역삼동 736' 'http://127.0.0.1:8770/api/search?sigungu=11680&limit=10&filters=mental,spine,criminal'
-```
-
-응답 형식:
-
-```json
-{
-  "origin": { "x": 127.034269, "y": 37.499643, "address": "서울 강남구 역삼동 736" },
-  "items": [
-    {
-      "institutionCode": 40002830,
-      "name": "기관명",
-      "type": "공공단체",
-      "address": "서울특별시 강남구 ...",
-      "workplaceNote": "근무지 : ...",
-      "phone": "02-...",
-      "distanceM": 520,
-      "car": { "minutes": 4.2, "km": 1.15 },
-      "transit": { "minutes": 18.5, "fare": 1500, "transfers": 0, "mode": "BUS" },
-      "restrictions": ["활동성 폐결핵"],
-      "quota2027": 5,
-      "slots2027": [
-        { "startDate": "2027-01-14", "vacancy": 2, "budae": "육군훈련소" }
-      ]
-    }
-  ],
-  "skipped": 2,
-  "filteredOut": 11,
-  "total": 13,
-  "only2027": true,
-  "quota2027Known": true
-}
-```
-
-### `GET /api/competition`
-선택한 시·군·구와 접수년도·회차의 복무지별 경쟁률, 스택 분포(`first3..first0`, `second3..second0`), 내 스택 당첨 확률을 반환합니다.
-
-- `sigungu` (필수): 시·군·구 코드
-- `year` (선택, 기본 `2026`): `2021`~`2026` (접수년도, 예: `2026`은 2027 소집)
-- `round` (선택, 기본 `1`): `1`(재학생입영원) 또는 `2`(본인선택)
-- `filters` (선택, 쉼표 구분): `/api/search`와 동일한 공익 유형 제외 필터
-- `myStack` (선택): `0`, `1`, `2`, `3`(`3스택+`) 중 하나
-- `address` (선택): 기준 주소 입력 시 직선거리(`distanceM`) 계산 포함
-
-```sh
-curl 'http://127.0.0.1:8770/api/competition?sigungu=11680&year=2026&round=1&myStack=1'
-```
-
-### `GET /api/institution-history`
-기관 코드 기준 역대 경쟁률 및 연도별 복무분야 정원 계획을 반환합니다.
-
-- `code` (필수): 기관 코드 (예: `40002830`)
-
-```sh
-curl 'http://127.0.0.1:8770/api/institution-history?code=40002830'
-```
-
-## Kakao REST API 키 설정
-
-지오코딩(`dapi.kakao.com/v2/local/search/address.json`)과 대중교통 경로(`dapi.kakao.com/v2/routing/publictraffic`) 조회에 Kakao REST API 키가 사용됩니다.
-
-1. 환경변수 `KAKAO_REST_KEY`로 전달:
-   ```sh
-   KAKAO_REST_KEY="여기에_키_입력" cargo run --release
-   ```
-2. 또는 `~/.config/gongikmap/secrets.env` 파일에 `KEY=VALUE` 형식으로 저장:
-   ```env
-   KAKAO_REST_KEY=여기에_키_입력
-   ```
-
-키가 없는 경우에도 요청은 실패하지 않습니다. 지오코딩은 프록시(`k-skill-proxy.nomadamas.org`)로 폴백되고, 대중교통은 `transit: null`, `transitReason: "transit_key_missing"`을 반환합니다. 키 값은 서버 로그나 응답에 절대 출력되지 않습니다.
-
-## 쿼터 및 동작 참고
-
-- **차량·대중교통 경로 조회**: 자치구 전체 기관이 아니라 **직선거리 상위 `limit`(10/20/30)개 기관에 대해서만** 자동차·대중교통 경로를 조회합니다.
-- **인메모리 지오코딩 메모이즈**: 동일 프로세스 실행 중 주소별 지오코딩 결과만 메모리에 보관하며 디스크에는 아무것도 저장하지 않습니다.
-- **공익모아 기관 목록**: API 제한(`pageSize <= 30`)에 맞춰 `pageSize=30`으로 페이지네이션 조회합니다.
+지역별 관측 자료, 출시 판단 기준과 구현 현황은 [기획 검토 및 로드맵](docs/PLANNING_IDEAS.md)에 있습니다.

@@ -1,7 +1,7 @@
 (() => {
   "use strict";
 
-  const publicKeys = ["tab", "region", "sigungu", "sigungus", "year", "round", "month", "budae", "field", "mode", "maxMin", "compare"];
+  const publicKeys = ["tab", "region", "sigungu", "sigungus", "year", "round", "month", "budae", "field", "mode", "maxMin", "compare", "limit", "only2027", "startDate", "seonBokMu"];
   const storageKey = "gongikmap.bookmarks.v1";
   const positive = n => Number.isSafeInteger(n) && n > 0;
 
@@ -48,7 +48,7 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  window.gongikPortfolio = {bookmarkButton, sanitizeBookmarks, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell};
+  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell};
   if (typeof document === "undefined") return;
 
   const id = key => document.getElementById(key);
@@ -62,6 +62,7 @@
   let viewTargets = null;
   let comparisonRequest;
   let portfolioRequest;
+  let lastPortfolio;
   let restored = false;
 
   function el(tag, text, className) {
@@ -129,8 +130,8 @@
 
   async function post(path, params, signal) {
     const response = await fetch("/api/" + path, {
-      method: "POST", headers: {"Content-Type": "application/x-www-form-urlencoded"},
-      body: new URLSearchParams(params), signal, cache: "no-store",
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(params), signal, cache: "no-store",
     });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "기관 자료 조회 실패");
@@ -143,13 +144,8 @@
     if (tab === "portfolio") return {...base,
       sigungus: [...districts.keys()].join(","), round: id("portfolio-round").value,
       month: monthInputs().filter(m => m.checked).map(m => m.value).join(","), maxMin: id("portfolio-limit").value};
-    if (tab === "zone") return {...base, ...window.gongikZoneMap?.getState?.(),
-      month: id("zone-month")?.value, mode: id("zone-mode")?.value, maxMin: id("zone-minutes")?.value,
-      budae: id("zone-budae")?.value, field: id("zone-field")?.value};
-    if (tab === "competition") return {...base, ...window.competition?.getState?.(),
-      year: id("comp-year").value, round: id("comp-round").value,
-      month: id("comp-months")?.querySelector('[aria-pressed="true"]')?.textContent.match(/^(\d+)월/)?.[1],
-      budae: id("comp-budae")?.value, field: id("comp-field")?.value};
+    if (tab === "zone") return {...base, ...window.gongikZoneMap.getState()};
+    if (tab === "competition") return {...base, ...window.competition.getState()};
     const commute = window.gongikCommute?.getState?.() || {};
     return {...base, ...commute, field: commute.serviceField ?? commute.field};
   }
@@ -196,20 +192,13 @@
     control.value = value;
   }
 
-  async function restoreFromUrl() {
-    if (restored || district.disabled || !district.value) return;
+  function restoreFromUrl(directory = []) {
+    if (restored) return;
     restored = true;
     const params = new URLSearchParams(window.location.search);
     const state = Object.fromEntries(publicKeys.filter(k => params.has(k)).map(k => [k, params.get(k)]));
     const region = id("region-select");
-    let directory = [];
-    if ((state.sigungu && !state.region) || state.sigungus) {
-      try {
-        const response = await fetch("/api/sigungus");
-        if (response.ok) directory = (await response.json()).items;
-        if (!state.region) state.region = directory.find(d => String(d.code) === state.sigungu)?.region;
-      } catch { /* The existing district options are still available. */ }
-    }
+    if (!state.region) state.region = directory.find(d => String(d.code) === state.sigungu)?.region;
     if (state.region && region.value !== state.region) {
       selectValue(region, state.region);
       region.dispatchEvent(new Event("change", {bubbles: true}));
@@ -225,28 +214,13 @@
       const months = (state.month || "").split(",");
       monthInputs().forEach(m => { m.checked = months.includes(m.value); });
     } else if (state.tab === "competition") {
-      selectValue(id("comp-year"), state.year);
-      selectValue(id("comp-round"), state.round);
-      selectValue(id("comp-budae"), state.budae);
-      if (state.field && id("comp-field")) {
-        const field = id("comp-field");
-        if (![...field.options].some(o => o.value === state.field)) {
-          const option = el("option", state.field);
-          option.value = state.field;
-          field.append(option);
-        }
-        field.value = state.field;
-      }
-      if (/^(?:[1-9]|1[0-2])$/.test(state.month)) id("comp-months")?.children[Number(state.month)]?.click();
+      window.competition.applyPublicState(state);
     } else if (state.tab === "zone") {
-      window.gongikZoneMap?.applyPublicState?.(state);
-      for (const [key, suffix] of [["month","month"],["mode","mode"],["maxMin","minutes"],["budae","budae"],["field","field"]]) {
-        selectValue(id("zone-" + suffix), state[key]);
-      }
+      window.gongikZoneMap.applyPublicState(state, directory);
     } else if (Object.keys(state).length) {
       window.gongikCommute?.applyPublicState?.(state.field ? {...state, serviceField: state.field} : state);
     }
-    if (["commute", "competition", "zone", "portfolio"].includes(state.tab)) id(state.tab + "-tab")?.click();
+    if (state.tab) window.gongikTabs.selectTabById(state.tab + "-tab");
     if (state.compare) {
       const shared = sharedTargets(state.compare);
       openCompare(shared);
@@ -325,9 +299,8 @@
     actions.append(label);
     for (const i of items) {
       const cell = el("td");
-      cell.append(routeButton(i));
-      if (viewTargets !== null) cell.append(bookmarkButton(i));
-      cell.append(button(viewTargets === null ? "찜 해제" : "비교에서 제외", () => removeTarget(i.institutionCode)));
+      cell.append(routeButton(i), bookmarkButton(i));
+      if (viewTargets !== null) cell.append(button("비교에서 제외", () => removeTarget(i.institutionCode)));
       actions.append(cell);
     }
     const scroll = el("div", null, "compare-scroll");
@@ -460,6 +433,7 @@
   }
 
   function renderPortfolio(data) {
+    lastPortfolio = data;
     const first = data.firstChoiceCandidates, second = data.secondChoiceCandidates;
     const byCode = new Map([...first,...second].map(i => [i.institutionCode, i]));
     const root = id("portfolio-results");
@@ -502,6 +476,7 @@
     const status = id("portfolio-status");
     const params = {sigungus: [...districts.keys()].join(",") || district.value,
       round: id("portfolio-round").value, myStack: id("portfolio-stack").value};
+    lastPortfolio = null;
     id("portfolio-results").replaceChildren();
     if (!params.sigungus) { status.textContent = "분석할 시·군·구를 선택해 주세요."; return; }
     const months = monthInputs().filter(m => m.checked).map(m => m.value);
@@ -521,39 +496,24 @@
     } catch (err) { if (!request.signal.aborted) status.textContent = err.message; }
   }
 
-  const tablist = document.querySelector(".view-tabs");
-  const tabs = () => [...tablist.querySelectorAll('[role="tab"]')];
-  tablist.addEventListener("click", event => {
-    const tab = event.target.closest('[role="tab"]');
-    if (!tab) return;
-    const active = tab.id === "portfolio-tab";
-    document.body.classList.toggle("portfolio-active", active);
-    panel.hidden = !active;
-    id("portfolio-tab").setAttribute("aria-selected", String(active));
-    id("portfolio-tab").tabIndex = active ? 0 : -1;
-    if (active) {
-      document.body.classList.remove("competition-active", "zone-active");
-      origin.required = false;
-      origin.setAttribute("aria-describedby", "portfolio-address-hint");
-      for (const b of tabs().filter(b => b !== tab)) {
-        b.setAttribute("aria-selected", "false");
-        b.tabIndex = -1;
-        const other = id(b.getAttribute("aria-controls"));
-        if (other) other.hidden = true;
-      }
-      renderDistricts();
+  function exportPortfolioCsv() {
+    const rows = [];
+    for (const [key, label] of [["firstChoiceCandidates", "1지망"], ["secondChoiceCandidates", "2지망"]]) {
+      for (const i of lastPortfolio?.[key] || []) rows.push([label,i.institutionCode,i.name,i.sigunguName,i.observedRound,
+        i.observedYears.join(", "),i.totalQuota2027,i.matchingQuota2027,i.totalUnfilledHistorySlots,i.transit?.minutes,i.car?.minutes]);
     }
+    return {filename: "지망별-포트폴리오.csv", headers: ["지망","기관 코드","기관명","시·군·구","회차","관측 연도","2027 티오","희망 월 티오","1지망 미달 건수","대중교통(분)","자동차(분)"], rows};
+  }
+  id("export-csv-btn").addEventListener("click", () => {
+    const tab = document.querySelector('.view-tabs [aria-selected="true"]').id;
+    const source = {"commute-tab": window.gongikCommute.exportCsvData, "competition-tab": window.competition.exportCsvData,
+      "zone-tab": window.gongikZoneMap.exportCsvData, "portfolio-tab": exportPortfolioCsv}[tab];
+    const {filename, headers, rows} = source();
+    const status = id("bookmark-status");
+    if (!rows.length) { status.textContent = "저장할 조회 결과가 없습니다."; return; }
+    exportCsv(filename, headers, rows);
+    status.textContent = rows.length + "행을 CSV로 저장했습니다.";
   });
-  tablist.addEventListener("keydown", event => {
-    const all = tabs(), at = all.indexOf(event.target);
-    if (at < 0) return;
-    const next = {ArrowLeft: (at + all.length - 1) % all.length, ArrowRight: (at + 1) % all.length, Home: 0, End: all.length - 1}[event.key];
-    if (next === undefined) return;
-    event.preventDefault();
-    event.stopPropagation();
-    all[next].focus();
-    all[next].click();
-  }, true);
   id("portfolio-form").addEventListener("submit", e => { e.preventDefault(); analyze(); });
   id("search-form").addEventListener("submit", e => {
     if (!panel.hidden) { e.preventDefault(); e.stopImmediatePropagation(); analyze(); }
@@ -588,8 +548,7 @@
     syncBookmarks();
     if (dialog.open && viewTargets === null) loadComparison();
   });
-  district.addEventListener("change", () => { queueMicrotask(restoreFromUrl); renderDistricts(); });
+  district.addEventListener("change", renderDistricts);
   renderDistricts();
   syncBookmarks();
-  restoreFromUrl();
 })();

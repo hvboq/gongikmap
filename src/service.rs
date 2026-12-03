@@ -333,6 +333,7 @@ pub struct SearchItem {
     pub phone: Option<String>,
     pub distance_m: i64,
     pub car: Option<CarRoute>,
+    pub car_reason: Option<&'static str>,
     pub transit: Option<TransitRoute>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transit_reason: Option<String>,
@@ -544,29 +545,47 @@ pub struct Backend {
     sigungus_memo: Mutex<Option<SigungusResponse>>,
 }
 
+fn upstream_failure(e: &ureq::Error) -> (&'static str, bool) {
+    use ureq::Error::*;
+    match e {
+        StatusCode(401 | 403) => ("auth_error", false),
+        StatusCode(429) => ("rate_limited", false),
+        StatusCode(408 | 500 | 502 | 503 | 504) | Io(_) | Timeout(_) | ConnectionFailed => {
+            (TRANSIT_REASON_UPSTREAM_ERROR, true)
+        }
+        _ => (TRANSIT_REASON_UPSTREAM_ERROR, false),
+    }
+}
+
 fn get_text_with_retry_agent(
     agent: &ureq::Agent,
     url: &str,
     kakao_key: Option<&str>,
-) -> Result<String, String> {
-    let mut last_err = String::new();
-    for attempt in 0..2 {
+) -> Result<String, &'static str> {
+    let fetch = || {
         let mut req = agent.get(url);
         if let Some(key) = kakao_key {
             req = req.header("Authorization", &format!("KakaoAK {key}"));
         }
-        match req.call() {
-            Ok(resp) => match resp.into_body().read_to_string() {
-                Ok(body) => return Ok(body),
-                Err(e) => last_err = format!("body read error: {e}"),
-            },
-            Err(e) => last_err = format!("http error: {e}"),
-        }
-        if attempt == 0 {
+        req.call()?.into_body().read_to_string()
+    };
+    match fetch() {
+        Err(e) if upstream_failure(&e).1 => {
             thread::sleep(RETRY_BACKOFF);
+            fetch().map_err(|e| upstream_failure(&e).0)
         }
+        result => result.map_err(|e| upstream_failure(&e).0),
     }
-    Err(last_err)
+}
+
+pub(crate) fn route_result<T>(
+    result: Result<Option<T>, &'static str>,
+) -> (Option<T>, Option<&'static str>) {
+    match result {
+        Ok(Some(v)) => (Some(v), None),
+        Ok(None) => (None, Some(TRANSIT_REASON_NO_ROUTE)),
+        Err(reason) => (None, Some(reason)),
+    }
 }
 
 fn fetch_sigungus_for_office(
@@ -671,7 +690,7 @@ impl Backend {
         &self,
         url: &str,
         kakao_auth: bool,
-    ) -> Result<String, String> {
+    ) -> Result<String, &'static str> {
         let key = if kakao_auth {
             self.kakao_key.as_str()
         } else {
@@ -918,14 +937,15 @@ impl Backend {
         oy: f64,
         dx: f64,
         dy: f64,
-    ) -> Result<Option<CarRoute>, String> {
+    ) -> Result<Option<CarRoute>, &'static str> {
         let key = QuantizedRouteKey::new([ox, oy, dx, dy], false);
         if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
             return Ok(Some(route));
         }
         let url = format!("{CAR_DIRECTIONS_URL}?origin={ox},{oy}&destination={dx},{dy}");
         let body = self.get_text_with_retry(&url, false)?;
-        let Some(route) = parse_car_response(&body)? else {
+        let Some(route) = parse_car_response(&body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?
+        else {
             return Ok(None);
         };
         insert_timed(
@@ -972,8 +992,9 @@ impl Backend {
             return (None, Some(TRANSIT_REASON_KEY_MISSING.to_string()));
         }
         let url = format!("{KAKAO_TRANSIT_URL}?start_x={ox}&start_y={oy}&end_x={dx}&end_y={dy}");
-        let Ok(body) = self.get_text_with_retry(&url, true) else {
-            return (None, Some(TRANSIT_REASON_UPSTREAM_ERROR.to_string()));
+        let body = match self.get_text_with_retry(&url, true) {
+            Ok(body) => body,
+            Err(reason) => return (None, Some(reason.into())),
         };
         match parse_publictraffic_response(&body) {
             Ok((Some(route), None)) => (Some(route), None),
@@ -1154,10 +1175,8 @@ impl Backend {
         let items = parallel_map(
             candidates,
             |(inst, quota_2027, slots_2027, pt, distance_m)| {
-                let car = self
-                    .fetch_car_cached(origin.x, origin.y, pt.x, pt.y)
-                    .ok()
-                    .flatten();
+                let (car, car_reason) =
+                    route_result(self.fetch_car_cached(origin.x, origin.y, pt.x, pt.y));
                 let (transit, transit_reason) =
                     self.fetch_transit_cached(origin.x, origin.y, pt.x, pt.y);
                 let restrictions = extract_restrictions(&inst);
@@ -1178,6 +1197,7 @@ impl Backend {
                     phone: inst.phone_number.filter(|p| !p.trim().is_empty()),
                     distance_m,
                     car,
+                    car_reason,
                     transit,
                     transit_reason,
                     restrictions,
@@ -1874,6 +1894,25 @@ mod tests {
         assert!(
             res.is_none(),
             "document losing the query's 시군구 token must be rejected"
+        );
+    }
+
+    #[test]
+    fn routing_errors_separate_auth_quota_and_retryable_failures() {
+        use ureq::Error::StatusCode;
+        assert_eq!(upstream_failure(&StatusCode(403)), ("auth_error", false));
+        assert_eq!(upstream_failure(&StatusCode(429)), ("rate_limited", false));
+        assert_eq!(
+            upstream_failure(&StatusCode(404)),
+            (TRANSIT_REASON_UPSTREAM_ERROR, false)
+        );
+        assert_eq!(
+            upstream_failure(&StatusCode(503)),
+            (TRANSIT_REASON_UPSTREAM_ERROR, true)
+        );
+        assert_eq!(
+            route_result::<u32>(Ok(None)).1,
+            Some(TRANSIT_REASON_NO_ROUTE)
         );
     }
 

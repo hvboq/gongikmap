@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::commute_zone::{fetch_slots, required_address};
 use crate::service::{
-    clean_geocode_address, haversine_m, round_1dp, workplace_note, Backend, CarRoute,
-    GeocodedPoint, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING, TRANSIT_REASON_NO_ROUTE,
+    clean_geocode_address, haversine_m, round_1dp, route_result, workplace_note, Backend, CarRoute,
+    GeocodedPoint, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING,
     TRANSIT_REASON_UPSTREAM_ERROR,
 };
 
@@ -100,10 +100,12 @@ fn sample(points: Vec<[f64; 2]>, limit: usize) -> Vec<[f64; 2]> {
 
 pub(crate) fn parse_publictraffic_detail(
     body: &str,
-) -> Result<Option<TransitDetail>, serde_json::Error> {
-    let data: Value = serde_json::from_str(body)?;
-    if data["status"].as_str().is_some_and(|s| s != "OK") {
-        return Ok(None);
+) -> Result<Option<TransitDetail>, &'static str> {
+    let data: Value = serde_json::from_str(body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?;
+    match data["status"].as_str() {
+        Some("NO_RESULTS") => return Ok(None),
+        Some("OK") | None => (),
+        _ => return Err(TRANSIT_REASON_UPSTREAM_ERROR),
     }
     let Some((seconds, route)) = list(&data["routes"])
         .iter()
@@ -290,14 +292,6 @@ pub(crate) struct RouteDetailResponse {
     car_reason: Option<&'static str>,
 }
 
-fn route_result<T>(result: Result<Option<T>, ()>) -> (Option<T>, Option<&'static str>) {
-    match result {
-        Ok(Some(v)) => (Some(v), None),
-        Ok(None) => (None, Some(TRANSIT_REASON_NO_ROUTE)),
-        Err(()) => (None, Some(TRANSIT_REASON_UPSTREAM_ERROR)),
-    }
-}
-
 pub(crate) fn detail(
     backend: &Backend,
     params: &HashMap<String, String>,
@@ -387,8 +381,7 @@ pub(crate) fn detail(
         (response.transit, response.transit_reason) = route_result(
             backend
                 .get_text_with_retry(&url, true)
-                .map_err(|_| ())
-                .and_then(|s| parse_publictraffic_detail(&s).map_err(|_| ())),
+                .and_then(|s| parse_publictraffic_detail(&s)),
         );
     } else {
         response.transit_reason = Some(TRANSIT_REASON_KEY_MISSING);
@@ -396,8 +389,7 @@ pub(crate) fn detail(
     (response.car, response.car_reason) = route_result(
         backend
             .get_text_with_retry(&car_url([pt.x, pt.y], [dx, dy]), false)
-            .map_err(|_| ())
-            .and_then(|s| parse_car_detail(&s).map_err(|_| ())),
+            .and_then(|s| parse_car_detail(&s).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)),
     );
     Ok(response)
 }

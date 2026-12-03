@@ -29,6 +29,7 @@
   const calendar = window.competition.calendarControls("commute", refresh);
   const dateInput = document.getElementById("commute-start-date");
   let pendingPublicState;
+  let lastSearch;
   for (const id of ["commute-budae", "commute-field", "commute-start-date"]) {
     document.getElementById(id).addEventListener("change", () => {
       if (addressInput.value.trim()) refresh();
@@ -53,7 +54,16 @@
     calendar.apply(state);
     syncFilterUI();
   }
-  window.gongikCommute = { getState, applyPublicState, refresh };
+  function exportCsvData() {
+    const headers = ["구분","기관 코드","기관명","기관유형","기관 주소","2027 티오","소집일","복무분야 (기관 연간 계획)","직선거리(m)","자동차(분)","대중교통(분)"];
+    const rows = [];
+    for (const [key, label] of [["items","확정"], ["unlocatedItems","위치 미확정"]]) {
+      for (const i of lastSearch?.[key] || []) rows.push([i.isHqAddress ? "본청" : label,i.institutionCode,i.name,i.type,i.address,
+        lastSearch.quota2027Known ? i.quota2027 : "미확인",i.slots2027.map(s => s.startDate).join(", "),i.serviceFields?.join(", "),i.distanceM,i.car?.minutes,i.transit?.minutes]);
+    }
+    return {filename: "티오-통근.csv", headers, rows};
+  }
+  window.gongikCommute = { getState, applyPublicState, refresh, exportCsvData };
 
   function getSelectedFilters() {
     return filterCheckboxes
@@ -240,7 +250,7 @@
     } else {
       var na = document.createElement("span");
       na.className = "muted";
-      na.textContent = "조회 불가";
+      na.textContent = window.gongikZoneMap.reasons[item.carReason] || "조회 불가";
       if (item.carReason) {
         na.title = item.carReason;
       }
@@ -285,7 +295,7 @@
     } else {
       var na = document.createElement("span");
       na.className = "muted";
-      na.textContent = "조회 불가";
+      na.textContent = window.gongikZoneMap.reasons[reason] || "조회 불가";
       if (reason) {
         na.title = reason;
       }
@@ -295,6 +305,9 @@
   }
 
   function renderResults(data) {
+    lastSearch = data;
+    const sigunguCode = Number(sigunguSelect.value);
+    const bookmark = item => window.gongikPortfolio.bookmarkButton({...item, sigunguCode});
     resultsBody.replaceChildren();
     calendar.render(data.monthSummary2027, data.availableServiceFields);
     const unlocated = data.unlocatedItems || [];
@@ -305,7 +318,7 @@
       const block = document.createElement("article");
       const meta = document.createElement("p");
       meta.textContent = [item.type, item.address || item.workplaceNote, item.phone].filter(Boolean).join(" · ");
-      block.append(window.competition.institutionButton(item.institutionCode, item.name),
+      block.append(window.competition.institutionButton(item.institutionCode, item.name), bookmark(item),
         ...window.competition.fieldPills(item.serviceFields), meta, ...renderQuota2027Cell(item, data.quota2027Known).childNodes);
       unlocatedList.append(block);
     }
@@ -372,7 +385,7 @@
       var nameTd = makeCell("기관명");
       var nameWrap = document.createElement("div");
       var nameEl = window.competition.institutionButton(item.institutionCode, item.name);
-      nameWrap.appendChild(nameEl);
+      nameWrap.append(nameEl, bookmark(item));
 
       if (Array.isArray(item.restrictions)) {
         var restrictEl = document.createElement("span");
@@ -436,8 +449,8 @@
       route.type = "button";
       route.className = "secondary-action";
       route.textContent = "경로·지도";
-      route.disabled = !window.gongikZoneMap?.openRouteDetail;
-      route.onclick = () => window.gongikZoneMap?.openRouteDetail?.(item);
+      route.onclick = () => window.gongikZoneMap.openRouteDetail({address: addressInput.value.trim(), sigungu: Number(sigunguSelect.value),
+        code: item.institutionCode || undefined, name: item.name || item.insName, instAddress: item.address, workplaceNote: item.workplaceNote});
       distTd.append(route);
       tr.appendChild(distTd);
 
@@ -458,9 +471,9 @@
     var filtered = allSigungus.filter(function (item) {
       return item.region === region;
     });
-    sigunguSelect.innerHTML = "";
+    sigunguSelect.replaceChildren();
     if (filtered.length === 0) {
-      sigunguSelect.innerHTML = '<option value="">선택 가능 지역 없음</option>';
+      sigunguSelect.replaceChildren(new Option("선택 가능 지역 없음", ""));
       sigunguSelect.disabled = true;
       searchBtn.disabled = true;
       return;
@@ -490,6 +503,17 @@
       populateSigungusForRegion(regionSelect.value, "");
     });
   }
+
+  sigunguSelect.addEventListener("change", () => {
+    searchSequence++;
+    searchController?.abort();
+    searchController = null;
+    lastSearch = null;
+    setLoading(false);
+    for (const section of [summarySection, resultsSection, odsayBanner, emptyState]) section.classList.add("hidden");
+    document.getElementById("unlocated-section").hidden = true;
+    clearError();
+  });
 
   function loadSigungus() {
     fetch("/api/sigungus")
@@ -533,7 +557,7 @@
         }
 
         if (regionSelect) {
-          regionSelect.innerHTML = "";
+          regionSelect.replaceChildren();
           regions.forEach(function (region) {
             var opt = document.createElement("option");
             opt.value = region;
@@ -550,14 +574,16 @@
             defaultRegion,
             defaultRegion === "서울특별시" ? "11680" : ""
           );
+          window.gongikPortfolio.restoreFromUrl(allSigungus);
           if (pendingPublicState) { applyPublicState(pendingPublicState); pendingPublicState = null; }
         }
       })
       .catch(function (err) {
         if (regionSelect) {
-          regionSelect.innerHTML = '<option value="">불러오기 실패</option>';
+          regionSelect.replaceChildren(new Option("불러오기 실패", ""));
         }
-        sigunguSelect.innerHTML = '<option value="">불러오기 실패</option>';
+        sigunguSelect.replaceChildren(new Option("불러오기 실패", ""));
+        window.gongikPortfolio.restoreFromUrl();
         var regionError = document.getElementById("region-error");
         regionError.textContent = err.message || "지역 목록을 불러오지 못했습니다.";
         regionError.classList.remove("hidden");

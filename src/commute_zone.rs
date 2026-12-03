@@ -5,9 +5,8 @@ use serde::Serialize;
 use crate::route_detail::geocode_origin;
 use crate::service::{
     aggregate_2027_mob, clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by,
-    parallel_map, workplace_note, Backend, CarRoute, GeocodedPoint, MobSlot2027, ProfileFilter,
-    RawNextMobSlot, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING, TRANSIT_REASON_NO_ROUTE,
-    TRANSIT_REASON_UPSTREAM_ERROR,
+    parallel_map, route_result, workplace_note, Backend, CarRoute, GeocodedPoint, MobSlot2027,
+    ProfileFilter, RawNextMobSlot, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING,
 };
 
 const ROUTE_BUDGET: usize = 36;
@@ -341,11 +340,11 @@ fn attach_route(backend: &Backend, mode: Mode, [ox, oy]: [f64; 2], item: &mut Zo
         Mode::Transit => {
             (item.transit, item.transit_reason) = backend.fetch_transit_cached(ox, oy, dx, dy)
         }
-        Mode::Car => match backend.fetch_car_cached(ox, oy, dx, dy) {
-            Ok(Some(route)) => item.car = Some(route),
-            Ok(None) => item.car_reason = Some(TRANSIT_REASON_NO_ROUTE.into()),
-            Err(_) => item.car_reason = Some(TRANSIT_REASON_UPSTREAM_ERROR.into()),
-        },
+        Mode::Car => {
+            let (car, reason) = route_result(backend.fetch_car_cached(ox, oy, dx, dy));
+            item.car = car;
+            item.car_reason = reason.map(str::to_owned);
+        }
     }
 }
 
