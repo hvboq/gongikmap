@@ -364,6 +364,11 @@ body {
   color: #b45309;
 }
 
+.workplace-note {
+  text-decoration: underline dotted;
+  text-underline-offset: 2px;
+}
+
 .restrict-ok {
   color: #15803d;
 }

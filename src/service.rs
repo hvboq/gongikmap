@@ -216,6 +216,8 @@ pub struct SearchItem {
     pub name: String,
     pub r#type: String,
     pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workplace_note: Option<String>,
     pub phone: Option<String>,
     pub distance_m: i64,
     pub car: Option<CarRoute>,
@@ -236,6 +238,7 @@ pub struct SearchResponse {
     pub filtered_out: usize,
     pub total: usize,
     pub only_2027: bool,
+    pub quota_2027_known: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -601,15 +604,12 @@ impl Backend {
             let url = format!(
                 "{GONGIKMOA_INSTITUTIONS_URL}?pageNo={page}&pageSize={INSTITUTION_PAGE_SIZE}&sigunguCode={sigungu_code}&includes=restrict_diseases"
             );
-            match self.get_text_with_retry(&url, false) {
-                Ok(page_body) => {
-                    match serde_json::from_str::<GongikmoaInstitutionsPage>(&page_body) {
-                        Ok(parsed) => items.extend(parsed.items),
-                        Err(e) => eprintln!("warn: institutions page {page} parse failed: {e}"),
-                    }
-                }
-                Err(e) => eprintln!("warn: institutions page {page} fetch failed: {e}"),
-            }
+            let body = self
+                .get_text_with_retry(&url, false)
+                .map_err(|e| format!("institutions page {page} fetch failed: {e}"))?;
+            let parsed: GongikmoaInstitutionsPage = serde_json::from_str(&body)
+                .map_err(|e| format!("institutions page {page} parse failed: {e}"))?;
+            items.extend(parsed.items);
         }
 
         Ok(items)
@@ -698,26 +698,24 @@ impl Backend {
             Err(e) => return Err(SearchError::Upstream(format!("기준 주소 조회 실패: {e}"))),
         };
 
-        let grouped: Vec<(RawInstitution, u32, Vec<MobSlot2027>)> = if only_2027 {
+        let quota_2027_known;
+        let grouped = if only_2027 {
             let raw_slots = self
                 .fetch_next_mob(sigungu_code)
                 .map_err(|e| SearchError::Upstream(format!("2027 티오 목록 조회 실패: {e}")))?;
+            quota_2027_known = true;
             aggregate_2027_mob(raw_slots)
         } else {
             let raw_institutions = self
                 .fetch_institutions(sigungu_code)
                 .map_err(|e| SearchError::Upstream(format!("기관 목록 조회 실패: {e}")))?;
-            let mob_map: HashMap<u64, (u32, Vec<MobSlot2027>)> = self
-                .fetch_next_mob(sigungu_code)
-                .ok()
-                .map(|raw_slots| {
-                    aggregate_2027_mob(raw_slots)
-                        .into_iter()
-                        .filter(|(inst, _, _)| inst.institution_code != 0)
-                        .map(|(inst, quota, slots)| (inst.institution_code, (quota, slots)))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let raw_slots = self.fetch_next_mob(sigungu_code);
+            quota_2027_known = raw_slots.is_ok();
+            let mob_map: HashMap<_, _> = aggregate_2027_mob(raw_slots.unwrap_or_default())
+                .into_iter()
+                .filter(|(inst, _, _)| inst.institution_code != 0)
+                .map(|(inst, quota, slots)| (inst.institution_code, (quota, slots)))
+                .collect();
             raw_institutions
                 .into_iter()
                 .map(|inst| {
@@ -771,10 +769,12 @@ impl Backend {
                 let car = self.fetch_car(origin.x, origin.y, pt.x, pt.y);
                 let (transit, transit_reason) = self.fetch_transit(origin.x, origin.y, pt.x, pt.y);
                 let restrictions = extract_restrictions(&inst);
+                let address = inst.address.unwrap_or_default();
                 SearchItem {
                     name: inst.name,
                     r#type: inst.inst_type,
-                    address: inst.address.unwrap_or_default(),
+                    workplace_note: workplace_note(&address).map(str::to_owned),
+                    address,
                     phone: inst.phone_number.filter(|p| !p.trim().is_empty()),
                     distance_m,
                     car,
@@ -794,8 +794,14 @@ impl Backend {
             filtered_out,
             total,
             only_2027,
+            quota_2027_known,
         })
     }
+}
+
+fn workplace_note(raw: &str) -> Option<&str> {
+    let note = raw.split_once('*')?.1.trim();
+    (!note.is_empty()).then_some(note)
 }
 
 pub fn clean_geocode_address(raw: &str) -> &str {
@@ -937,7 +943,7 @@ pub fn extract_restrictions(inst: &RawInstitution) -> Vec<String> {
         .is_some_and(|v| v.eq_ignore_ascii_case("Y"))
     {
         push_unique_label(&mut labels, "성범죄 제한");
-    } else if is_statutory_criminal_organ(inst) {
+    } else if is_criminal_restricted(inst) {
         push_unique_label(&mut labels, "수형·범죄경력 제한");
     }
     labels
@@ -949,43 +955,61 @@ pub enum SearchError {
     Upstream(String),
 }
 
-pub fn extract_sigungu_token(query: &str) -> Option<String> {
-    let tokens: Vec<String> = query
+fn sido_prefixes(token: &str) -> Option<&'static [&'static str]> {
+    Some(match token {
+        "서울특별시" | "서울시" | "서울" => &["서울"],
+        "부산광역시" | "부산시" | "부산" => &["부산"],
+        "대구광역시" | "대구시" | "대구" => &["대구"],
+        "인천광역시" | "인천시" | "인천" => &["인천"],
+        "대전광역시" | "대전시" | "대전" => &["대전"],
+        "울산광역시" | "울산시" | "울산" => &["울산"],
+        "세종특별자치시" | "세종시" | "세종" => &["세종"],
+        "경기도" | "경기" => &["경기"],
+        "강원특별자치도" | "강원도" | "강원" => &["강원"],
+        "충청북도" | "충북" => &["충북", "충청북"],
+        "충청남도" | "충남" => &["충남", "충청남"],
+        "전북특별자치도" | "전라북도" | "전북" => &["전북", "전라북"],
+        "경상북도" | "경북" => &["경북", "경상북"],
+        "경상남도" | "경남" => &["경남", "경상남"],
+        "제주특별자치도" | "제주도" | "제주" => &["제주"],
+        "전남광주통합특별시" | "광주광역시" | "광주시" | "전라남도" | "전남" | "광주" => {
+            &["전남", "광주", "전라남"]
+        }
+        _ => return None,
+    })
+}
+
+fn early_address_tokens(query: &str) -> impl Iterator<Item = &str> {
+    query
         .split_whitespace()
         .take(3)
-        .map(|t| {
-            t.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | '.' | '[' | ']'))
-                .to_string()
-        })
-        .filter(|t| !t.is_empty())
-        .collect();
+        .map(|t| t.trim_matches(['(', ')', ',', '.', '[', ']']))
+}
 
+pub fn extract_sigungu_token(query: &str) -> Option<String> {
     let is_sido = |t: &str| {
         t.ends_with("특별시")
             || t.ends_with("광역시")
             || t.ends_with("특별자치시")
             || t.ends_with("특별자치도")
             || t.ends_with('도')
-            || matches!(
-                t,
-                "서울시" | "부산시" | "대구시" | "인천시" | "광주시" | "대전시" | "울산시" | "세종시"
-            )
+            || sido_prefixes(t).is_some()
     };
 
-    for t in &tokens {
+    for t in early_address_tokens(query) {
         if is_sido(t) {
             continue;
         }
         if t.chars().count() >= 2 && (t.ends_with('구') || t.ends_with('군')) {
-            return Some(t.clone());
+            return Some(t.to_owned());
         }
     }
-    for t in &tokens {
+    for t in early_address_tokens(query) {
         if is_sido(t) {
             continue;
         }
         if t.chars().count() >= 2 && t.ends_with('시') {
-            return Some(t.clone());
+            return Some(t.to_owned());
         }
     }
     None
@@ -1002,31 +1026,27 @@ pub fn parse_kakao_address_response(
     }
 
     let required_token = extract_sigungu_token(query);
+    let required_sido = early_address_tokens(query).find_map(sido_prefixes);
 
     for doc in &parsed.documents {
-        let addr_name = doc
-            .address
-            .as_ref()
-            .and_then(|a| a.address_name.as_deref())
-            .or(doc.address_name.as_deref())
-            .or(doc
-                .road_address
+        let names = [
+            doc.address.as_ref().and_then(|a| a.address_name.as_deref()),
+            doc.address_name.as_deref(),
+            doc.road_address
                 .as_ref()
-                .and_then(|r| r.address_name.as_deref()))
-            .unwrap_or("");
-
-        if let Some(ref token) = required_token {
-            let matches_any = addr_name.contains(token.as_str())
-                || doc
-                    .address_name
-                    .as_deref()
-                    .is_some_and(|s| s.contains(token.as_str()))
-                || doc
-                    .road_address
-                    .as_ref()
-                    .and_then(|r| r.address_name.as_deref())
-                    .is_some_and(|s| s.contains(token.as_str()));
-            if !matches_any {
+                .and_then(|r| r.address_name.as_deref()),
+        ];
+        let mut names = names.into_iter().flatten().filter(|name| !name.is_empty());
+        if let Some(token) = &required_token {
+            if !names.clone().any(|name| name.contains(token)) {
+                continue;
+            }
+        }
+        if let Some(prefixes) = required_sido {
+            if !names
+                .clone()
+                .any(|name| prefixes.iter().any(|p| name.trim_start().starts_with(p)))
+            {
                 continue;
             }
         }
@@ -1034,15 +1054,17 @@ pub fn parse_kakao_address_response(
         let (Ok(x), Ok(y)) = (doc.x.parse::<f64>(), doc.y.parse::<f64>()) else {
             continue;
         };
-        let resolved_addr = if addr_name.is_empty() {
-            query.trim().to_string()
-        } else {
-            addr_name.to_string()
-        };
+        if !x.is_finite()
+            || !y.is_finite()
+            || !(120.0..=135.0).contains(&x)
+            || !(30.0..=45.0).contains(&y)
+        {
+            continue;
+        }
         return Ok(Some(GeocodedPoint {
             x,
             y,
-            address: resolved_addr,
+            address: names.next().unwrap_or(query.trim()).to_owned(),
         }));
     }
 
@@ -1182,6 +1204,89 @@ fn hex_val(b: u8) -> Option<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn welfare_criminal_filter_and_badge_agree_for_n() {
+        let inst: RawInstitution =
+            serde_json::from_str(r#"{"type":"사회복지시설","sexualOffenseRestrictedYn":"N"}"#)
+                .unwrap();
+        assert!(is_restricted_by(&inst, ProfileFilter::Criminal));
+        assert_eq!(extract_restrictions(&inst), ["수형·범죄경력 제한"]);
+    }
+
+    #[test]
+    fn geocoding_checks_sido_for_homonymous_districts_and_merged_regions() {
+        for (query, returned, accepted) in [
+            ("부산광역시 중구 중앙대로 1", "서울 중구 중앙대로 1", false),
+            ("부산시 강서구 중앙로 1", "서울 강서구 부산로 1", false),
+            (
+                "대한민국 부산시 중구 중앙대로 1",
+                "부산 중구 중앙대로 1",
+                true,
+            ),
+            (
+                "전남광주통합특별시 강진군 중앙로 1",
+                "전남 강진군 중앙로 1",
+                true,
+            ),
+            (
+                "전남광주통합특별시 강진군 중앙로 1",
+                "전남광주통합특별시 강진군 중앙로 1",
+                true,
+            ),
+        ] {
+            let body = serde_json::json!({"documents":[{
+                "x":"127", "y":"37", "road_address":{"address_name":returned}
+            }]});
+            assert_eq!(
+                parse_kakao_address_response(&body.to_string(), query)
+                    .unwrap()
+                    .is_some(),
+                accepted,
+                "{query} -> {returned}"
+            );
+        }
+    }
+
+    #[test]
+    fn geocoding_skips_invalid_coordinates_and_keeps_searching() {
+        let invalid: Vec<_> = [
+            ("119", "37"),
+            ("136", "37"),
+            ("127", "29"),
+            ("127", "46"),
+            ("NaN", "37"),
+            ("127", "NaN"),
+            ("inf", "37"),
+        ]
+        .into_iter()
+        .map(|(x, y)| serde_json::json!({"x": x, "y": y}))
+        .collect();
+        let mut fixture = serde_json::json!({"documents":invalid});
+        assert!(
+            parse_kakao_address_response(&fixture.to_string(), "중앙로 1")
+                .unwrap()
+                .is_none()
+        );
+        fixture["documents"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"x":"120", "y":"45"}));
+        let hit = parse_kakao_address_response(&fixture.to_string(), "중앙로 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!((hit.x, hit.y), (120.0, 45.0));
+    }
+
+    #[test]
+    fn workplace_note_preserves_only_nonempty_annotation() {
+        assert_eq!(
+            workplace_note("중앙로 1 * 근무지: 소재지 내 초,중학교 등 "),
+            Some("근무지: 소재지 내 초,중학교 등")
+        );
+        assert_eq!(workplace_note("중앙로 1 *  "), None);
+        assert_eq!(workplace_note("중앙로 1"), None);
+    }
 
     #[test]
     fn batch_geocoding_only_requests_distinct_nonempty_cache_misses() {

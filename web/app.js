@@ -134,7 +134,7 @@
     return td;
   }
 
-  function renderQuota2027Cell(item) {
+  function renderQuota2027Cell(item, quota2027Known) {
     var td = makeCell("2027 티오", "num");
     if (typeof item.quota2027 === "number" && item.quota2027 > 0) {
       var badge = document.createElement("span");
@@ -175,7 +175,7 @@
     } else {
       var none = document.createElement("span");
       none.className = "muted";
-      none.textContent = "없음";
+      none.textContent = quota2027Known === false ? "조회 불가" : "없음";
       td.appendChild(none);
     }
     return td;
@@ -332,6 +332,13 @@
         nameWrap.appendChild(restrictEl);
       }
 
+      if (item.workplaceNote) {
+        var note = document.createElement("span");
+        note.className = "inst-meta workplace-note";
+        note.textContent = "근무지 별도배정";
+        note.title = item.workplaceNote;
+        nameWrap.appendChild(note);
+      }
       nameTd.appendChild(nameWrap);
       tr.appendChild(nameTd);
 
@@ -365,7 +372,7 @@
       tr.appendChild(phoneTd);
 
       // 2027 티오
-      tr.appendChild(renderQuota2027Cell(item));
+      tr.appendChild(renderQuota2027Cell(item, data.quota2027Known));
 
       // 직선거리
       var distTd = makeCell("직선거리", "num");
@@ -549,8 +556,8 @@
         renderResults(res.body);
       })
       .catch(function (err) {
-        if (sequence !== searchSequence || err.name === "AbortError") return;
-        showError(err.message || "검색 중 오류가 발생했습니다.");
+        if (sequence !== searchSequence || (err && err.name === "AbortError")) return;
+        showError((err && err.message) || "검색 중 오류가 발생했습니다.");
       })
       .finally(function () {
         if (sequence !== searchSequence) return;
