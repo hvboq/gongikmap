@@ -1,5 +1,6 @@
 mod commute_zone;
 mod competition;
+mod portfolio;
 mod route_detail;
 mod service;
 
@@ -20,7 +21,6 @@ fn main() {
     let bind_addr = format!("{host}:{port}");
 
     let kakao_key = KakaoKey::load();
-    let zone_routes = commute_zone::RouteCache::new(kakao_key.as_str().is_some());
     let backend = Arc::new(Backend::new(kakao_key));
 
     let server = Server::http(&bind_addr).unwrap_or_else(|e| {
@@ -34,17 +34,16 @@ fn main() {
         for _ in 0..8 {
             let server = Arc::clone(&server);
             let backend = Arc::clone(&backend);
-            let zone_routes = &zone_routes;
             scope.spawn(move || {
                 while let Ok(request) = server.recv() {
-                    handle_request(request, &backend, zone_routes);
+                    handle_request(request, &backend);
                 }
             });
         }
     });
 }
 
-fn handle_request(mut request: Request, backend: &Backend, routes: &commute_zone::RouteCache) {
+fn handle_request(mut request: Request, backend: &Backend) {
     let raw_url = request.url().to_string();
     let (path, query_str) = match raw_url.split_once('?') {
         Some((p, q)) => (p, q),
@@ -53,7 +52,15 @@ fn handle_request(mut request: Request, backend: &Backend, routes: &commute_zone
 
     if !(*request.method() == Method::Get
         || (*request.method() == Method::Post
-            && matches!(path, "/api/search" | "/api/competition" | "/api/commute-zone" | "/api/route-detail")))
+            && matches!(
+                path,
+                "/api/search"
+                    | "/api/competition"
+                    | "/api/commute-zone"
+                    | "/api/route-detail"
+                    | "/api/portfolio"
+                    | "/api/compare"
+            )))
     {
         return respond_json(request, 405, &json!({"error":"Method not allowed"}));
     }
@@ -63,8 +70,16 @@ fn handle_request(mut request: Request, backend: &Backend, routes: &commute_zone
     };
 
     match path {
-        "/api/commute-zone" => respond_result(request, commute_zone::search(backend, routes, &params)),
-        "/api/route-detail" => respond_result(request, route_detail::detail(backend, routes.has_transit_key, &params)),
+        "/api/commute-zone" => respond_result(request, commute_zone::search(backend, &params)),
+        "/api/route-detail" => respond_result(request, route_detail::detail(backend, &params)),
+        "/api/portfolio" => respond_result(request, portfolio::portfolio(backend, &params)),
+        "/api/compare" => respond_result(request, portfolio::compare(backend, &params)),
+        "/portfolio_compare.js" => serve_static(
+            request,
+            "web/portfolio_compare.js",
+            include_bytes!("../web/portfolio_compare.js"),
+            "application/javascript; charset=utf-8",
+        ),
         "/zone_map.js" => serve_static(
             request,
             "web/zone_map.js",
@@ -235,13 +250,19 @@ pub(crate) fn parse_request_params(
 ) -> Result<HashMap<String, String>, String> {
     let mut params = parse_query(query_str);
     if request.method() == &Method::Post {
-        merge_json_body(&mut params, request.as_reader())?;
+        let form = request.headers().iter().any(|header| {
+            header.field.equiv("Content-Type")
+                && header.value.as_str().split(';').next().is_some_and(|v| {
+                    v.trim()
+                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+                })
+        });
+        params.extend(post_params(request.as_reader(), !form)?);
     }
     Ok(params)
 }
 
-fn merge_json_body(params: &mut HashMap<String, String>, reader: impl Read) -> Result<(), String> {
-    use serde_json::Value;
+fn post_params(reader: impl Read, json: bool) -> Result<HashMap<String, String>, String> {
     let mut bytes = Vec::new();
     reader
         .take(32769)
@@ -250,12 +271,29 @@ fn merge_json_body(params: &mut HashMap<String, String>, reader: impl Read) -> R
     if bytes.len() > 32768 {
         return Err("요청 본문이 너무 큽니다.".into());
     }
-    if bytes.is_empty() {
-        return Ok(());
+    if !json {
+        return Ok(parse_query(
+            std::str::from_utf8(&bytes).map_err(|_| "UTF-8 본문이 필요합니다.")?,
+        ));
     }
+    let mut params = HashMap::new();
+    merge_json_body(&mut params, &bytes)?;
+    Ok(params)
+}
+
+fn merge_json_body(params: &mut HashMap<String, String>, bytes: &[u8]) -> Result<(), String> {
+    use serde_json::Value;
     let object: serde_json::Map<String, Value> =
-        serde_json::from_slice(&bytes).map_err(|_| "JSON 객체가 필요합니다.")?;
+        serde_json::from_slice(bytes).map_err(|_| "JSON 객체가 필요합니다.")?;
     for (key, value) in object {
+        if matches!(
+            key.as_str(),
+            "address" | "instAddress" | "name" | "workplaceNote"
+        ) && !value.is_string()
+            && !value.is_null()
+        {
+            return Err("주소와 기관명은 문자열이어야 합니다.".into());
+        }
         let text = match value {
             Value::Null => continue,
             Value::String(s) => s,
@@ -275,7 +313,7 @@ fn merge_json_body(params: &mut HashMap<String, String>, reader: impl Read) -> R
             }
             _ => return Err("지원하지 않는 JSON 값입니다.".into()),
         };
-        if !text.is_empty() {
+        if !text.is_empty() || key == "sigungus" {
             params.insert(key, text);
         }
     }
@@ -351,9 +389,15 @@ mod tests {
             [&p["limit"], &p["only2027"], &p["filters"], &p["month"]].map(String::as_str),
             ["20", "true", "a,b,3", "4"]
         );
+        assert_eq!(
+            post_params(b"filters=a&filters=b&q=a+b".as_slice(), false).unwrap()["filters"],
+            "a,b"
+        );
+        assert!(post_params(vec![32; 32769].as_slice(), false).is_err());
+        assert!(post_params(b"".as_slice(), true).is_err());
         assert!(merge_json_body(&mut p, b"[]".as_slice()).is_err());
         assert_eq!(
-            merge_json_body(&mut p, vec![32; 32769].as_slice()).unwrap_err(),
+            post_params(vec![32; 32769].as_slice(), true).unwrap_err(),
             "요청 본문이 너무 큽니다."
         );
     }

@@ -1,15 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
-use crate::route_detail::{car_url, geocode_origin, workplace_note};
+use crate::route_detail::geocode_origin;
 use crate::service::{
     aggregate_2027_mob, clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by,
-    parallel_map, parse_car_response, Backend, CarRoute, GeocodedPoint, MobSlot2027, ProfileFilter,
+    parallel_map, workplace_note, Backend, CarRoute, GeocodedPoint, MobSlot2027, ProfileFilter,
     RawNextMobSlot, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING, TRANSIT_REASON_NO_ROUTE,
     TRANSIT_REASON_UPSTREAM_ERROR,
 };
@@ -18,42 +14,6 @@ const ROUTE_BUDGET: usize = 36;
 const HQ_ROUTE_BUDGET: usize = 10;
 const SECONDARY_BUDGET: usize = 24;
 type Params = HashMap<String, String>;
-
-pub(crate) fn read_params(reader: &mut dyn Read) -> Result<Params, SearchError> {
-    const LIMIT: u64 = 32 * 1024;
-    let mut body = Vec::new();
-    reader
-        .take(LIMIT + 1)
-        .read_to_end(&mut body)
-        .map_err(|_| SearchError::BadRequest("요청을 읽을 수 없습니다.".into()))?;
-    if body.len() as u64 > LIMIT {
-        return Err(SearchError::BadRequest(
-            "요청은 32 KiB 이하여야 합니다.".into(),
-        ));
-    }
-    let fields: serde_json::Map<String, Value> = serde_json::from_slice(&body)
-        .map_err(|_| SearchError::BadRequest("JSON 객체가 필요합니다.".into()))?;
-    fields
-        .into_iter()
-        .map(|(key, value)| {
-            let v = match value {
-                Value::String(s) => s,
-                Value::Number(n)
-                    if matches!(key.as_str(), "maxMinutes" | "month" | "code" | "sigungu")
-                        && n.is_u64() =>
-                {
-                    n.to_string()
-                }
-                _ => {
-                    return Err(SearchError::BadRequest(
-                        "요청 값의 형식이 올바르지 않습니다.".into(),
-                    ))
-                }
-            };
-            Ok((key, v))
-        })
-        .collect()
-}
 
 pub(crate) fn required_address(params: &Params) -> Result<&str, SearchError> {
     params
@@ -156,16 +116,11 @@ pub(crate) fn fetch_slots(
     backend: &Backend,
     district: u32,
 ) -> Result<Vec<RawNextMobSlot>, SearchError> {
-    let url = format!("https://apiv2.gongikmoa.com/gov/next-mob?sigunguCode={district}");
-    let err = || {
+    backend.fetch_next_mob(district).map_err(|_| {
         SearchError::Upstream(format!(
             "{district} 시·군·구의 소집 계획을 읽을 수 없습니다."
         ))
-    };
-    let data = backend
-        .get_text_with_retry(&url, false)
-        .map_err(|_| err())?;
-    serde_json::from_str(&data).map_err(|_| err())
+    })
 }
 
 #[derive(Clone, Serialize)]
@@ -300,26 +255,11 @@ fn eligible(
     (items, months)
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Plan {
-    year: u32,
-    service_field_name: String,
-}
-
 fn attach_fields(backend: &Backend, mut item: ZoneItem) -> ZoneItem {
     if item.institution_code == 0 {
         return item;
     }
-    let url = format!(
-        "https://apiv2.gongikmoa.com/gov/mob/year-plans/{}",
-        item.institution_code
-    );
-    if let Some(plans) = backend
-        .get_text_with_retry(&url, false)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<Plan>>(&s).ok())
-    {
+    if let Ok(plans) = backend.fetch_year_plans_cached(item.institution_code) {
         item.service_field_year = plans.iter().map(|p| p.year).filter(|y| *y <= 2027).max();
         item.service_fields = plans
             .into_iter()
@@ -395,80 +335,17 @@ fn select_routes(
     (checked, unchecked)
 }
 
-#[derive(Clone)]
-enum Route {
-    Transit(TransitRoute),
-    Car(CarRoute),
-}
-
-type RouteKey = (Mode, [i32; 4]);
-pub(crate) struct RouteCache {
-    pub(crate) has_transit_key: bool,
-    entries: Mutex<HashMap<RouteKey, (Instant, Route)>>,
-}
-
-impl RouteCache {
-    pub(crate) fn new(has_transit_key: bool) -> Self {
-        Self {
-            has_transit_key,
-            entries: Mutex::default(),
+fn attach_route(backend: &Backend, mode: Mode, [ox, oy]: [f64; 2], item: &mut ZoneItem) {
+    let [dx, dy] = item.point.expect("located routing candidate");
+    match mode {
+        Mode::Transit => {
+            (item.transit, item.transit_reason) = backend.fetch_transit_cached(ox, oy, dx, dy)
         }
-    }
-    fn get(
-        &self,
-        backend: &Backend,
-        mode: Mode,
-        o: [f64; 2],
-        d: [f64; 2],
-    ) -> Result<Route, String> {
-        const TTL: Duration = Duration::from_secs(600);
-        let key = (
-            mode,
-            [o[0], o[1], d[0], d[1]].map(|n| (n * 100_000.0).round() as i32),
-        );
-        let lock = || self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((t, route)) = lock().get(&key) {
-            if t.elapsed() < TTL {
-                return Ok(route.clone());
-            }
-        }
-        let route = match mode {
-            Mode::Transit => {
-                let (route, reason) = backend.fetch_transit(o[0], o[1], d[0], d[1]);
-                route
-                    .map(Route::Transit)
-                    .ok_or_else(|| reason.unwrap_or_else(|| TRANSIT_REASON_NO_ROUTE.into()))?
-            }
-            Mode::Car => {
-                let body = backend
-                    .get_text_with_retry(&car_url(o, d), false)
-                    .map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?;
-                parse_car_response(&body)
-                    .map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?
-                    .filter(|r| r.minutes >= 0.0 && r.km >= 0.0)
-                    .map(Route::Car)
-                    .ok_or(TRANSIT_REASON_NO_ROUTE)?
-            }
-        };
-        let mut entries = lock();
-        if entries.len() >= 4096 {
-            entries.retain(|_, (t, _)| t.elapsed() < TTL);
-            if entries.len() >= 4096 {
-                return Ok(route);
-            }
-        }
-        entries.insert(key, (Instant::now(), route.clone()));
-        Ok(route)
-    }
-
-    fn attach(&self, backend: &Backend, mode: Mode, origin: [f64; 2], item: &mut ZoneItem) {
-        let dest = item.point.expect("located routing candidate");
-        match self.get(backend, mode, origin, dest) {
-            Ok(Route::Transit(r)) => item.transit = Some(r),
-            Ok(Route::Car(r)) => item.car = Some(r),
-            Err(s) if mode == Mode::Car => item.car_reason = Some(s),
-            Err(s) => item.transit_reason = Some(s),
-        }
+        Mode::Car => match backend.fetch_car_cached(ox, oy, dx, dy) {
+            Ok(Some(route)) => item.car = Some(route),
+            Ok(None) => item.car_reason = Some(TRANSIT_REASON_NO_ROUTE.into()),
+            Err(_) => item.car_reason = Some(TRANSIT_REASON_UPSTREAM_ERROR.into()),
+        },
     }
 }
 
@@ -525,7 +402,6 @@ pub(crate) struct CommuteZoneResponse {
 
 pub(crate) fn search(
     backend: &Backend,
-    routes: &RouteCache,
     params: &Params,
 ) -> Result<CommuteZoneResponse, SearchError> {
     let q = Query::parse(params)?;
@@ -584,9 +460,9 @@ pub(crate) fn search(
     let route_checked_count = checked.len();
     let o = [origin.x, origin.y];
     let check = |mut i: ZoneItem| {
-        routes.attach(backend, q.mode, o, &mut i);
+        attach_route(backend, q.mode, o, &mut i);
         if i.transit_reason.as_deref() == Some(TRANSIT_REASON_KEY_MISSING) {
-            routes.attach(backend, Mode::Car, o, &mut i);
+            attach_route(backend, Mode::Car, o, &mut i);
         }
         i
     };
@@ -598,7 +474,7 @@ pub(crate) fn search(
     );
     let rest = within.split_off(SECONDARY_BUDGET.min(within.len()));
     within = parallel_map(within, |mut i| {
-        routes.attach(backend, q.mode.secondary(), o, &mut i);
+        attach_route(backend, q.mode.secondary(), o, &mut i);
         if q.service_field.is_empty() {
             attach_fields(backend, i)
         } else {
@@ -624,7 +500,7 @@ pub(crate) fn search(
         candidate_count,
         route_checked_count,
         over_cutoff_count,
-        transit_key_missing: !routes.has_transit_key,
+        transit_key_missing: !backend.has_kakao_key(),
         month_summary_2027: months,
         within_cutoff_items: within,
         hq_items: hq,
@@ -672,28 +548,29 @@ mod tests {
                 "{key_value}"
             );
             let body = serde_json::to_vec(&p).unwrap();
-            let p = read_params(&mut &body[..]).unwrap();
+            let p = crate::post_params(&body[..], true).unwrap();
             assert!(matches!(Query::parse(&p), Err(SearchError::BadRequest(_))));
         }
         assert!(Query::parse(&crate::parse_query("address=a")).is_err());
-        let p = read_params(
-            &mut br#"{"address":"a","sigungus":"1","maxMinutes":120,"month":12}"#.as_slice(),
+        let p = crate::post_params(
+            br#"{"address":"a","sigungus":"1","maxMinutes":120,"month":12}"#.as_slice(),
+            true,
         )
         .unwrap();
         assert_eq!(Query::parse(&p).unwrap().month, Some(12));
         for v in [
             json!([]),
             json!({"address":3}),
-            json!({"maxMinutes":15.7}),
-            json!({"sigungus":[1]}),
+            json!({"maxMinutes":{"value":15}}),
+            json!({"sigungus":[true]}),
         ] {
-            assert!(read_params(&mut v.to_string().as_bytes()).is_err());
+            assert!(crate::post_params(v.to_string().as_bytes(), true).is_err());
         }
         let mut body = b"{}".to_vec();
         body.resize(32 * 1024, b' ');
-        assert!(read_params(&mut &body[..]).is_ok());
+        assert!(crate::post_params(&body[..], true).is_ok());
         body.push(b' ');
-        assert!(read_params(&mut &body[..]).is_err());
+        assert!(crate::post_params(&body[..], true).is_err());
     }
 
     fn row(

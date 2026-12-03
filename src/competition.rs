@@ -55,6 +55,7 @@ struct Slot {
     #[serde(default)]
     pub(crate) service_fields: Vec<String>,
     institution_code: u64,
+    address: Option<String>,
     ins_name: String,
     ins_type: String,
     #[serde(flatten)]
@@ -64,48 +65,21 @@ struct Slot {
     second_choice_rate: f64,
     max_stack_label: &'static str,
     max_stack_rate: f64,
-    my_stack_odds: Option<Odds>,
+    my_stack_counts: Option<StackCounts>,
     distance_m: Option<i64>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Odds {
+struct StackCounts {
     higher: u64,
-    same: u64,
-    remaining_seats: u64,
-    win_prob_pct: f64,
-    tier: &'static str,
-    label: String,
+    same: u32,
 }
 
-fn odds(vacancy: u32, first: [u32; 4], stack: usize) -> Odds {
-    let higher = first[stack + 1..].iter().copied().map(u64::from).sum();
-    let same = u64::from(first[stack]);
-    let remaining_seats = u64::from(vacancy).saturating_sub(higher);
-    let contenders = same + 1;
-    let (win_prob_pct, tier, label) = if remaining_seats == 0 {
-        (0.0, "impossible", "상위스택 마감 (0%)".into())
-    } else if contenders <= remaining_seats {
-        (100.0, "safe", "정원내 안정 (100%)".into())
-    } else {
-        let pct = round_1dp(remaining_seats as f64 / contenders as f64 * 100.0);
-        let (tier, text) = if pct >= 50.0 {
-            ("favorable", "추첨 유리")
-        } else if pct >= 20.0 {
-            ("contended", "추첨 경합")
-        } else {
-            ("reach", "추첨 도전")
-        };
-        (pct, tier, format!("{text} ({pct:.1}%)"))
-    };
-    Odds {
-        higher,
-        same,
-        remaining_seats,
-        win_prob_pct,
-        tier,
-        label,
+fn stack_counts(first: [u32; 4], stack: usize) -> StackCounts {
+    StackCounts {
+        higher: first[stack + 1..].iter().copied().map(u64::from).sum(),
+        same: first[stack],
     }
 }
 
@@ -120,7 +94,7 @@ impl RawSlot {
     fn analyze(self, my_stack: Option<usize>) -> Slot {
         let Self { institution, plan } = self;
         let (max_stack_label, count) = [
-            ("3스택+", plan.first3),
+            ("원천 분류 3", plan.first3),
             ("2스택", plan.first2),
             ("1스택", plan.first1),
             ("0스택", plan.first0),
@@ -144,18 +118,15 @@ impl RawSlot {
             service_fields: vec![],
             restrictions: extract_restrictions(&institution),
             institution_code: institution.institution_code,
+            address: institution.address,
             ins_name: institution.name,
             ins_type: institution.inst_type,
             first_choice_rate: rate(plan.first_choice_applicants.into(), vacancy),
             second_choice_rate: rate(plan.second_choice_applicants.into(), vacancy),
             max_stack_label,
             max_stack_rate: rate(count.into(), vacancy),
-            my_stack_odds: my_stack.map(|stack| {
-                odds(
-                    plan.vacancy,
-                    [plan.first0, plan.first1, plan.first2, plan.first3],
-                    stack,
-                )
+            my_stack_counts: my_stack.map(|stack| {
+                stack_counts([plan.first0, plan.first1, plan.first2, plan.first3], stack)
             }),
             distance_m: None,
             plan,
@@ -525,16 +496,17 @@ mod tests {
         assert_eq!(slot["restrictions"], json!(["정신과질환"]));
         assert_eq!(slot["firstChoiceRate"], 181.0);
         assert_eq!(slot["secondChoiceRate"], 91.0);
-        assert_eq!(slot["maxStackLabel"], "3스택+");
+        assert_eq!(slot["maxStackLabel"], "원천 분류 3");
         assert_eq!(slot["maxStackRate"], 23.0);
-        assert_eq!(slot["myStackOdds"]["winProbPct"], 4.2);
+        assert_eq!(slot["myStackCounts"], json!({"higher":0, "same":23}));
+        assert!(slot.get("myStackOdds").is_none());
         assert_eq!(slot["distanceM"], Value::Null);
     }
 
     #[test]
     fn highest_tier_checks_all_first_choices_before_second_choices() {
         let labels = [
-            "3스택+",
+            "원천 분류 3",
             "2스택",
             "1스택",
             "0스택",
@@ -566,36 +538,20 @@ mod tests {
             let slot = slot.analyze(None);
             assert_eq!(slot.max_stack_label, label);
             assert_eq!(slot.max_stack_rate, if index == 8 { 0.0 } else { 1.7 });
-            assert!(slot.my_stack_odds.is_none());
+            assert!(slot.my_stack_counts.is_none());
         }
     }
 
     #[test]
-    fn prospective_applicant_competes_only_after_higher_stacks() {
-        let first = [12, 15, 9, 4];
-        for (stack, higher, same, seats, pct, tier) in [
-            (0, 28, 12, 0, 0.0, "impossible"),
-            (1, 13, 15, 2, 12.5, "reach"),
-            (2, 4, 9, 11, 100.0, "safe"),
-            (3, 0, 4, 15, 100.0, "safe"),
-        ] {
-            let o = odds(15, first, stack);
-            assert_eq!(
-                (o.higher, o.same, o.remaining_seats, o.win_prob_pct, o.tier),
-                (higher, same, seats, pct, tier)
-            );
+    fn selected_stack_counts_observed_first_choice_applicants() {
+        for (stack, higher, same) in [(0, 28, 12), (1, 13, 15), (2, 4, 9), (3, 0, 4)] {
+            let counts = stack_counts([12, 15, 9, 4], stack);
+            assert_eq!((counts.higher, counts.same), (higher, same));
         }
-        for (same, pct, tier) in [
-            (0, 100.0, "safe"),
-            (1, 50.0, "favorable"),
-            (4, 20.0, "contended"),
-            (5, 16.7, "reach"),
-        ] {
-            let o = odds(1, [0, 0, 0, same], 3);
-            assert_eq!((o.win_prob_pct, o.tier), (pct, tier));
-        }
-        assert_eq!(odds(1, [u32::MAX; 4], 3).same + 1, 1 + u64::from(u32::MAX));
-        assert_eq!(odds(1, [u32::MAX; 4], 0).higher, 3 * u64::from(u32::MAX));
+        assert_eq!(
+            stack_counts([u32::MAX; 4], 0).higher,
+            3 * u64::from(u32::MAX)
+        );
     }
 
     #[test]
@@ -610,11 +566,7 @@ mod tests {
             (s.first_choice_rate, s.second_choice_rate, s.max_stack_rate),
             (0.0, 0.0, 0.0)
         );
-        let odds = s.my_stack_odds.as_ref().unwrap();
-        assert_eq!(
-            (odds.win_prob_pct, odds.tier, odds.label.as_str()),
-            (0.0, "impossible", "상위스택 마감 (0%)")
-        );
+        assert_eq!(s.my_stack_counts.as_ref().unwrap().same, 23);
 
         let empty = analyze(serde_json::from_str("[]").unwrap(), &[], None);
         assert_eq!(empty.total, 0);

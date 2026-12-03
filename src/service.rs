@@ -407,6 +407,7 @@ pub struct RawInstitution {
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawNextMobSlot {
+    pub sigungu: Option<DistrictName>,
     #[serde(default)]
     pub start_date: String,
     #[serde(default)]
@@ -415,6 +416,11 @@ pub struct RawNextMobSlot {
     pub budae: Option<String>,
     #[serde(default)]
     pub institution: Option<RawInstitution>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DistrictName {
+    pub name: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -906,19 +912,29 @@ impl Backend {
             .map(|(_, v)| v.clone())
     }
 
-    pub(crate) fn fetch_car_cached(&self, ox: f64, oy: f64, dx: f64, dy: f64) -> Option<CarRoute> {
+    pub(crate) fn fetch_car_cached(
+        &self,
+        ox: f64,
+        oy: f64,
+        dx: f64,
+        dy: f64,
+    ) -> Result<Option<CarRoute>, String> {
         let key = QuantizedRouteKey::new([ox, oy, dx, dy], false);
         if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
-            return Some(route);
+            return Ok(Some(route));
         }
-        let route = self.fetch_car(ox, oy, dx, dy)?;
+        let url = format!("{CAR_DIRECTIONS_URL}?origin={ox},{oy}&destination={dx},{dy}");
+        let body = self.get_text_with_retry(&url, false)?;
+        let Some(route) = parse_car_response(&body)? else {
+            return Ok(None);
+        };
         insert_timed(
             &mut lock(&self.route_memo),
             key,
             CachedRouteEntry::Car(route.clone()),
             1024,
         );
-        Some(route)
+        Ok(Some(route))
     }
 
     pub(crate) fn fetch_transit_cached(
@@ -943,12 +959,6 @@ impl Backend {
             );
         }
         result
-    }
-
-    fn fetch_car(&self, ox: f64, oy: f64, dx: f64, dy: f64) -> Option<CarRoute> {
-        let url = format!("{CAR_DIRECTIONS_URL}?origin={ox},{oy}&destination={dx},{dy}");
-        let body = self.get_text_with_retry(&url, false).ok()?;
-        parse_car_response(&body).ok().flatten()
     }
 
     pub fn fetch_transit(
@@ -1144,7 +1154,10 @@ impl Backend {
         let items = parallel_map(
             candidates,
             |(inst, quota_2027, slots_2027, pt, distance_m)| {
-                let car = self.fetch_car_cached(origin.x, origin.y, pt.x, pt.y);
+                let car = self
+                    .fetch_car_cached(origin.x, origin.y, pt.x, pt.y)
+                    .ok()
+                    .flatten();
                 let (transit, transit_reason) =
                     self.fetch_transit_cached(origin.x, origin.y, pt.x, pt.y);
                 let restrictions = extract_restrictions(&inst);
@@ -1482,6 +1495,9 @@ pub fn parse_car_response(json_str: &str) -> Result<Option<CarRoute>, String> {
     let Some(summary) = &route.summary else {
         return Ok(None);
     };
+    if summary.duration < 0.0 || summary.distance < 0.0 {
+        return Err("잘못된 자동차 경로 값입니다.".into());
+    }
     Ok(Some(CarRoute {
         minutes: round_1dp(summary.duration / 60.0),
         km: round_2dp(summary.distance / 1000.0),
@@ -2181,6 +2197,7 @@ mod tests {
 
         let slots = vec![
             RawNextMobSlot {
+                sigungu: None,
                 start_date: "2027-04-08".to_string(),
                 vacancy: 1,
                 budae: Some(" 육군훈련소 ".to_string()),
@@ -2192,12 +2209,14 @@ mod tests {
                 }),
             },
             RawNextMobSlot {
+                sigungu: None,
                 start_date: "2027-01-14".to_string(),
                 vacancy: 2,
                 budae: Some("육군훈련소".to_string()),
                 institution: Some(gangnam),
             },
             RawNextMobSlot {
+                sigungu: None,
                 start_date: "2026-12-10".to_string(),
                 vacancy: 3,
                 budae: Some("육군훈련소".to_string()),
@@ -2208,6 +2227,7 @@ mod tests {
                 }),
             },
             RawNextMobSlot {
+                sigungu: None,
                 start_date: "2027-03-04".to_string(),
                 vacancy: 0,
                 budae: None,
@@ -2218,6 +2238,7 @@ mod tests {
                 }),
             },
             RawNextMobSlot {
+                sigungu: None,
                 start_date: "2027-02-25".to_string(),
                 vacancy: 3,
                 budae: Some("".to_string()),

@@ -5,17 +5,10 @@ use serde_json::Value;
 
 use crate::commute_zone::{fetch_slots, required_address};
 use crate::service::{
-    clean_geocode_address, haversine_m, round_1dp, Backend, CarRoute, GeocodedPoint, SearchError,
-    TransitRoute, TRANSIT_REASON_KEY_MISSING, TRANSIT_REASON_NO_ROUTE,
+    clean_geocode_address, haversine_m, round_1dp, workplace_note, Backend, CarRoute,
+    GeocodedPoint, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING, TRANSIT_REASON_NO_ROUTE,
     TRANSIT_REASON_UPSTREAM_ERROR,
 };
-
-pub(crate) fn workplace_note(address: &str) -> Option<&str> {
-    address
-        .split_once('*')
-        .map(|(_, n)| n.trim())
-        .filter(|n| !n.is_empty())
-}
 
 pub(crate) fn car_url(origin: [f64; 2], dest: [f64; 2]) -> String {
     format!("https://k-skill-proxy.nomadamas.org/v1/kakao-mobility/directions?origin={},{}&destination={},{}", origin[0], origin[1], dest[0], dest[1])
@@ -26,7 +19,7 @@ pub(crate) fn geocode_origin(
     address: &str,
 ) -> Result<GeocodedPoint, SearchError> {
     backend
-        .geocode(address)
+        .geocode_origin(address)
         .map_err(|_| SearchError::Upstream("출발지 주소 조회에 실패했습니다.".into()))?
         .ok_or_else(|| SearchError::BadRequest("출발지 주소를 찾을 수 없습니다.".into()))
 }
@@ -307,7 +300,6 @@ fn route_result<T>(result: Result<Option<T>, ()>) -> (Option<T>, Option<&'static
 
 pub(crate) fn detail(
     backend: &Backend,
-    has_key: bool,
     params: &HashMap<String, String>,
 ) -> Result<RouteDetailResponse, SearchError> {
     let Request {
@@ -390,7 +382,7 @@ pub(crate) fn detail(
     response.destination.y = Some(dy);
     response.unlocated = false;
     response.straight_distance_m = Some(haversine_m(pt.y, pt.x, dy, dx).round() as i64);
-    if has_key {
+    if backend.has_kakao_key() {
         let url = format!("https://dapi.kakao.com/v2/routing/publictraffic?start_x={}&start_y={}&end_x={dx}&end_y={dy}", pt.x, pt.y);
         (response.transit, response.transit_reason) = route_result(
             backend
@@ -432,7 +424,7 @@ mod tests {
                 "{query}"
             );
             let body = serde_json::to_vec(&p).unwrap();
-            let json = crate::commute_zone::read_params(&mut &body[..]).unwrap();
+            let json = crate::post_params(&body[..], true).unwrap();
             assert!(matches!(
                 parse_request(&json),
                 Err(SearchError::BadRequest(_))
