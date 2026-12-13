@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Empty, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
@@ -17,7 +18,10 @@ use tiny_http::{Header, Method, Request, Response, Server, StatusCode};
 use service::{percent_decode, Backend, KakaoKey, ProfileFilter, SearchError};
 
 const DEFAULT_PORT: u16 = 8770;
+const HTTP_WORKERS: usize = 8;
+const MAX_CONCURRENT_API_REQUESTS: usize = HTTP_WORKERS / 2;
 const MAX_REQUEST_TARGET_BYTES: usize = 4096;
+const MAX_POST_BODY_BYTES: usize = 32_768;
 const HTML_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 fn parse_port(raw: Option<&str>) -> Result<u16, String> {
@@ -38,6 +42,23 @@ fn load_port() -> Result<u16, String> {
     }
 }
 
+fn parse_bool_env(name: &str, raw: Option<&str>) -> Result<bool, String> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false") => Ok(false),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") => Ok(true),
+        Some(_) => Err(format!("invalid {name}")),
+    }
+}
+
+fn load_bool_env(name: &str) -> Result<bool, String> {
+    match std::env::var(name) {
+        Ok(val) => parse_bool_env(name, Some(&val)),
+        Err(std::env::VarError::NotPresent) => parse_bool_env(name, None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} must be valid UTF-8")),
+    }
+}
+
 fn loopback_bind_addr(port: u16) -> SocketAddr {
     SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
@@ -49,10 +70,21 @@ fn main() {
         eprintln!("{e}");
         std::process::exit(1);
     });
+    let no_fallback_proxy = load_bool_env("NO_FALLBACK_PROXY").unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
+    let require_same_origin = load_bool_env("REQUIRE_SAME_ORIGIN").unwrap_or_else(|e| {
+        eprintln!("{e}");
+        std::process::exit(1);
+    });
     let bind_addr = loopback_bind_addr(port);
 
-    let kakao_key = KakaoKey::load();
-    let backend = Arc::new(Backend::new(kakao_key));
+    let (kakao_key, key_warnings) = KakaoKey::load_with_warnings();
+    for warning in key_warnings {
+        eprintln!("{warning}");
+    }
+    let backend = Arc::new(Backend::with_options(kakao_key, !no_fallback_proxy));
 
     let server = Server::http(bind_addr).unwrap_or_else(|e| {
         eprintln!("failed to bind {bind_addr}: {e}");
@@ -63,16 +95,38 @@ fn main() {
         .to_ip()
         .map(|addr| addr.port())
         .unwrap_or(port);
-    eprintln!("gongikmap listening on http://127.0.0.1:{bound_port}");
+    let key_mode = if backend.has_kakao_key() {
+        "kakao key: configured"
+    } else if no_fallback_proxy {
+        "kakao key: missing, fallback proxy: disabled"
+    } else {
+        "kakao key: missing, fallback proxy: enabled"
+    };
+    let origin_mode = if require_same_origin {
+        ", require same-origin: on"
+    } else {
+        ""
+    };
+    eprintln!("gongikmap listening on http://127.0.0.1:{bound_port} ({key_mode}{origin_mode})");
 
     let server = Arc::new(server);
+    let active_api = AtomicUsize::new(0);
     thread::scope(|scope| {
-        for _ in 0..8 {
+        for _ in 0..HTTP_WORKERS {
             let server = Arc::clone(&server);
             let backend = Arc::clone(&backend);
+            let active_api = &active_api;
             scope.spawn(move || {
                 while let Ok(request) = server.recv() {
-                    run_request_isolated(|| handle_request(request, &backend, bound_port));
+                    run_request_isolated(|| {
+                        handle_request_with_policy(
+                            request,
+                            &backend,
+                            bound_port,
+                            active_api,
+                            require_same_origin,
+                        )
+                    });
                 }
             });
         }
@@ -81,6 +135,32 @@ fn main() {
 
 fn run_request_isolated(f: impl FnOnce()) {
     let _ = panic::catch_unwind(AssertUnwindSafe(f));
+}
+
+struct ApiPermit<'a>(&'a AtomicUsize);
+
+impl<'a> ApiPermit<'a> {
+    fn acquire(active_api: &'a AtomicUsize) -> Option<Self> {
+        let mut active = active_api.load(Ordering::Relaxed);
+        while active < MAX_CONCURRENT_API_REQUESTS {
+            match active_api.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(Self(active_api)),
+                Err(current) => active = current,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for ApiPermit<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn validate_host(headers: &[Header], port: u16) -> Option<String> {
@@ -112,28 +192,62 @@ fn validate_host(headers: &[Header], port: u16) -> Option<String> {
     None
 }
 
+#[cfg(test)]
 fn validate_api_origin(headers: &[Header], validated_host: &str) -> bool {
-    let mut fetch_sites = headers
+    validate_api_origin_policy(headers, validated_host, false)
+}
+
+fn validate_api_origin_policy(
+    headers: &[Header],
+    validated_host: &str,
+    require_same_origin: bool,
+) -> bool {
+    let mut has_same_site = false;
+    for value in headers
         .iter()
         .filter(|h| h.field.equiv("Sec-Fetch-Site"))
-        .map(|h| h.value.as_str());
-    if fetch_sites.any(|v| !matches!(v, "same-origin" | "none")) {
-        return false;
+        .map(|h| h.value.as_str())
+    {
+        if !matches!(value, "same-origin" | "none") {
+            return false;
+        }
+        if value == "same-origin" {
+            has_same_site = true;
+        }
     }
 
-    let expected = format!("http://{validated_host}");
+    let bare_port80 = validated_host.strip_suffix(":80");
+    let matches_expected = |value: &str, suffix_ok: bool| {
+        [Some(validated_host), bare_port80]
+            .into_iter()
+            .flatten()
+            .map(|host| format!("http://{host}"))
+            .any(|expected| {
+                if suffix_ok {
+                    value
+                        .strip_prefix(&expected)
+                        .is_some_and(|path| path.is_empty() || path.starts_with(['/', '?', '#']))
+                } else {
+                    value == expected
+                }
+            })
+    };
+
     let mut origins = headers.iter().filter(|h| h.field.equiv("Origin"));
-    if origins.next().is_some_and(|h| h.value.as_str() != expected) || origins.next().is_some() {
+    let origin = origins.next();
+    if origin.is_some_and(|h| !matches_expected(h.value.as_str(), false))
+        || origins.next().is_some()
+    {
         return false;
     }
     let mut referers = headers.iter().filter(|h| h.field.equiv("Referer"));
-    let same_origin = referers.next().is_none_or(|h| {
-        h.value
-            .as_str()
-            .strip_prefix(&expected)
-            .is_some_and(|path| path.is_empty() || path.starts_with(['/', '?', '#']))
-    });
-    same_origin && referers.next().is_none()
+    let referer = referers.next();
+    if referer.is_some_and(|h| !matches_expected(h.value.as_str(), true))
+        || referers.next().is_some()
+    {
+        return false;
+    }
+    !require_same_origin || has_same_site || origin.is_some() || referer.is_some()
 }
 
 fn is_request_target_too_long(url: &str) -> bool {
@@ -141,7 +255,9 @@ fn is_request_target_too_long(url: &str) -> bool {
 }
 
 fn public_upstream_error(raw: &str) -> &'static str {
-    if raw.starts_with("기준 주소 조회 실패") {
+    if raw.contains(service::FALLBACK_PROXY_DISABLED_ERR) {
+        "카카오 REST 키가 설정되지 않았고 외부 폴백 프록시가 비활성화되어 주소를 조회할 수 없습니다."
+    } else if raw.starts_with("기준 주소 조회 실패") {
         "기준 주소 조회 실패"
     } else if raw.starts_with("2027 티오 목록 조회 실패") {
         "2027 티오 목록 조회 실패"
@@ -156,7 +272,18 @@ fn public_upstream_error(raw: &str) -> &'static str {
     }
 }
 
-fn handle_request(mut request: Request, backend: &Backend, port: u16) {
+#[cfg(test)]
+fn handle_request(request: Request, backend: &Backend, port: u16, active_api: &AtomicUsize) {
+    handle_request_with_policy(request, backend, port, active_api, false);
+}
+
+fn handle_request_with_policy(
+    mut request: Request,
+    backend: &Backend,
+    port: u16,
+    active_api: &AtomicUsize,
+    require_same_origin: bool,
+) {
     let Some(validated_host) = validate_host(request.headers(), port) else {
         respond_json(request, 403, &json!({ "error": "Forbidden" }));
         return;
@@ -173,7 +300,10 @@ fn handle_request(mut request: Request, backend: &Backend, port: u16) {
         None => (raw_url.as_str(), ""),
     };
 
-    if path.starts_with("/api/") && !validate_api_origin(request.headers(), &validated_host) {
+    let is_api = path.starts_with("/api/");
+    if is_api
+        && !validate_api_origin_policy(request.headers(), &validated_host, require_same_origin)
+    {
         return respond_json(request, 403, &json!({ "error": "Forbidden" }));
     }
     if !(*request.method() == Method::Get
@@ -181,6 +311,7 @@ fn handle_request(mut request: Request, backend: &Backend, port: u16) {
             && matches!(
                 path,
                 "/api/search"
+                    | "/api/institution-catalog"
                     | "/api/competition"
                     | "/api/commute-zone"
                     | "/api/route-detail"
@@ -190,6 +321,19 @@ fn handle_request(mut request: Request, backend: &Backend, port: u16) {
     {
         return respond_json(request, 405, &json!({"error":"Method not allowed"}));
     }
+    // Keep workers available to serve the page when upstream lookups are slow.
+    let _api_permit = if is_api {
+        let Some(permit) = ApiPermit::acquire(active_api) else {
+            return respond_json(
+                request,
+                503,
+                &json!({"error":"조회 요청이 많습니다. 잠시 후 다시 시도해 주세요."}),
+            );
+        };
+        Some(permit)
+    } else {
+        None
+    };
     let params = match parse_request_params(&mut request, query_str) {
         Ok(p) => p,
         Err(error) => return respond_json(request, 400, &json!({ "error": error })),
@@ -234,6 +378,22 @@ fn handle_request(mut request: Request, backend: &Backend, port: u16) {
             "application/javascript; charset=utf-8",
         ),
         "/api/competition" => respond_result(request, competition::competition(backend, &params)),
+        "/api/institution-catalog" => {
+            let Some(sigungu_code) = params
+                .get("sigungu")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|v| *v > 0)
+            else {
+                respond_json(
+                    request,
+                    400,
+                    &json!({ "error": "유효한 sigungu 코드가 필요합니다." }),
+                );
+                return;
+            };
+            let address = params.get("address").map(String::as_str);
+            respond_result(request, backend.institution_catalog(sigungu_code, address));
+        }
         "/api/institution-history" => {
             respond_result(request, competition::history(backend, &params))
         }
@@ -370,14 +530,34 @@ pub(crate) fn parse_request_params(
 ) -> Result<HashMap<String, String>, String> {
     let mut params = parse_query(query_str);
     if request.method() == &Method::Post {
-        let form = request.headers().iter().any(|header| {
-            header.field.equiv("Content-Type")
-                && header.value.as_str().split(';').next().is_some_and(|v| {
-                    v.trim()
-                        .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-                })
-        });
-        params.extend(post_params(request.as_reader(), !form)?);
+        let mut content_types = request
+            .headers()
+            .iter()
+            .filter(|h| h.field.equiv("Content-Type"))
+            .map(|h| h.value.as_str().split(';').next().unwrap_or("").trim());
+        let Some(media_type) = content_types.next() else {
+            return Err("Content-Type 헤더가 필요합니다.".into());
+        };
+        if content_types.next().is_some() {
+            return Err("단일 Content-Type 헤더가 필요합니다.".into());
+        }
+        let json = if media_type.eq_ignore_ascii_case("application/json") {
+            true
+        } else if media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+            false
+        } else {
+            return Err(
+                "Content-Type은 application/json 또는 application/x-www-form-urlencoded여야 합니다."
+                    .into(),
+            );
+        };
+        if request
+            .body_length()
+            .is_some_and(|len| len > MAX_POST_BODY_BYTES)
+        {
+            return Err("요청 본문이 너무 큽니다.".into());
+        }
+        params.extend(post_params(request.as_reader(), json)?);
     }
     for key in ["address", "instAddress"] {
         if let Some(value) = params.get(key) {
@@ -390,10 +570,10 @@ pub(crate) fn parse_request_params(
 fn post_params(reader: impl Read, json: bool) -> Result<HashMap<String, String>, String> {
     let mut bytes = Vec::new();
     reader
-        .take(32769)
+        .take((MAX_POST_BODY_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .map_err(|_| "요청 본문을 읽을 수 없습니다.")?;
-    if bytes.len() > 32768 {
+    if bytes.len() > MAX_POST_BODY_BYTES {
         return Err("요청 본문이 너무 큽니다.".into());
     }
     if !json {
@@ -486,8 +666,9 @@ fn apply_common_headers<R: Read>(resp: &mut Response<R>) {
 }
 
 fn build_static_response(embedded: &'static [u8], content_type: &str) -> Response<Cursor<Vec<u8>>> {
-    let mut resp = Response::from_data(embedded);
+    let mut resp = Response::from_data(embedded).with_chunked_threshold(usize::MAX);
     add_header(&mut resp, "Content-Type", content_type);
+    add_header(&mut resp, "Cache-Control", "no-cache");
     apply_common_headers(&mut resp);
     if content_type.starts_with("text/html") {
         add_header(&mut resp, "X-Frame-Options", "DENY");
@@ -505,7 +686,9 @@ fn build_favicon_response() -> Response<Empty> {
 fn build_json_response<T: serde::Serialize>(status: u16, payload: &T) -> Response<Cursor<Vec<u8>>> {
     let body = serde_json::to_vec(payload)
         .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
-    let mut resp = Response::from_data(body).with_status_code(StatusCode(status));
+    let mut resp = Response::from_data(body)
+        .with_status_code(StatusCode(status))
+        .with_chunked_threshold(usize::MAX);
     add_header(&mut resp, "Content-Type", "application/json; charset=utf-8");
     apply_common_headers(&mut resp);
     add_header(&mut resp, "Cache-Control", "no-store");
@@ -730,7 +913,10 @@ mod tests {
             header_value(html.headers(), "Content-Security-Policy"),
             Some(HTML_CSP)
         );
-        assert_eq!(header_value(html.headers(), "Cache-Control"), None);
+        assert_eq!(
+            header_value(html.headers(), "Cache-Control"),
+            Some("no-cache")
+        );
 
         let js = build_static_response(b"console.log(1);", "application/javascript; charset=utf-8");
         assert_eq!(
@@ -747,7 +933,10 @@ mod tests {
         );
         assert_eq!(header_value(js.headers(), "X-Frame-Options"), None);
         assert_eq!(header_value(js.headers(), "Content-Security-Policy"), None);
-        assert_eq!(header_value(js.headers(), "Cache-Control"), None);
+        assert_eq!(
+            header_value(js.headers(), "Cache-Control"),
+            Some("no-cache")
+        );
 
         let fav = build_favicon_response();
         assert_eq!(fav.status_code(), StatusCode(204));
@@ -788,6 +977,30 @@ mod tests {
         );
         assert_eq!(header_value(api.headers(), "X-Frame-Options"), None);
         assert_eq!(header_value(api.headers(), "Content-Security-Policy"), None);
+
+        let large_server = Server::http(loopback_bind_addr(0)).unwrap();
+        let large_port = large_server.server_addr().to_ip().unwrap().port();
+        let large_handle = thread::spawn(move || {
+            let req = large_server.recv().unwrap();
+            let _ = req.respond(build_static_response(
+                &[b'x'; 40_960],
+                "application/javascript; charset=utf-8",
+            ));
+        });
+        let mut stream = TcpStream::connect(loopback_bind_addr(large_port)).unwrap();
+        stream
+            .write_all(
+                format!(
+                    "GET /large.js HTTP/1.1\r\nHost: 127.0.0.1:{large_port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut raw_resp = String::new();
+        stream.read_to_string(&mut raw_resp).unwrap();
+        large_handle.join().unwrap();
+        assert!(raw_resp.contains("Content-Length: 40960\r\n"));
+        assert!(!raw_resp.contains("Transfer-Encoding: chunked"));
     }
 
     #[test]
@@ -801,11 +1014,15 @@ mod tests {
             "2027 티오 목록 조회 실패"
         );
         assert_eq!(
+            public_upstream_error("2027 티오 목록 조회 실패: upstream status 500"),
+            "2027 티오 목록 조회 실패"
+        );
+        assert_eq!(
             public_upstream_error("기관 목록 조회 실패: io: connection refused"),
             "기관 목록 조회 실패"
         );
         assert_eq!(
-            public_upstream_error("모집 자료 조회 실패: http status: 500"),
+            public_upstream_error("모집 자료 조회 실패: 모든 지역·연도 실패"),
             "모집 자료 조회 실패"
         );
         assert_eq!(
@@ -835,13 +1052,17 @@ mod tests {
         let server_worker = Arc::clone(&server);
         let backend_worker = Arc::clone(&backend);
         let worker = thread::spawn(move || {
-            for i in 0..6 {
+            let active_api = AtomicUsize::new(0);
+            for i in 0..8 {
                 let req = server_worker.recv().unwrap();
+                if i >= 6 {
+                    active_api.store(MAX_CONCURRENT_API_REQUESTS, Ordering::Relaxed);
+                }
                 run_request_isolated(|| {
                     if i == 4 {
                         panic!("simulated worker panic");
                     }
-                    handle_request(req, &backend_worker, port);
+                    handle_request(req, &backend_worker, port, &active_api);
                 });
             }
         });
@@ -882,7 +1103,36 @@ mod tests {
         assert!(recovered.starts_with("HTTP/1.1 200 "));
         assert!(recovered.contains("X-Frame-Options: DENY"));
 
+        let busy = send_raw(&format!(
+            "GET /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(busy.starts_with("HTTP/1.1 503 "));
+        assert!(busy.contains("Content-Type: application/json"));
+        let page_during_lookup = send_raw(&format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ));
+        assert!(page_during_lookup.starts_with("HTTP/1.1 200 "));
+
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn api_capacity_is_released_when_a_request_unwinds() {
+        let active_api = AtomicUsize::new(0);
+        let _permits: Vec<_> = (1..MAX_CONCURRENT_API_REQUESTS)
+            .map(|_| ApiPermit::acquire(&active_api).unwrap())
+            .collect();
+        let permit = ApiPermit::acquire(&active_api).unwrap();
+        assert!(ApiPermit::acquire(&active_api).is_none());
+        run_request_isolated(move || {
+            let _permit = permit;
+            panic!("simulated request panic");
+        });
+        assert_eq!(
+            active_api.load(Ordering::Relaxed),
+            MAX_CONCURRENT_API_REQUESTS - 1
+        );
+        assert!(ApiPermit::acquire(&active_api).is_some());
     }
     #[test]
     fn json_params_override_query_and_bound_body() {
@@ -907,5 +1157,201 @@ mod tests {
             post_params(vec![32; 32769].as_slice(), true).unwrap_err(),
             "요청 본문이 너무 큽니다."
         );
+    }
+
+    #[test]
+    fn port_80_origin_and_strict_post_content_type_are_enforced() {
+        assert!(validate_api_origin(
+            &[
+                hdr("Origin", "http://127.0.0.1"),
+                hdr("Referer", "http://127.0.0.1/compare?tab=portfolio"),
+            ],
+            "127.0.0.1:80"
+        ));
+        assert!(validate_api_origin(
+            &[
+                hdr("Origin", "http://localhost"),
+                hdr("Referer", "http://localhost/"),
+            ],
+            "localhost:80"
+        ));
+        assert!(!validate_api_origin(
+            &[hdr("Origin", "http://127.0.0.1:8080")],
+            "127.0.0.1:80"
+        ));
+        assert!(!validate_api_origin(
+            &[hdr("Origin", "http://localhost")],
+            "127.0.0.1:80"
+        ));
+
+        let server = Server::http(loopback_bind_addr(0)).unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let backend = Arc::new(Backend::new(KakaoKey::from_option(None)));
+        let server_worker = server;
+        let worker = thread::spawn(move || {
+            let active_api = AtomicUsize::new(0);
+            for _ in 0..5 {
+                let req = server_worker.recv().unwrap();
+                handle_request(req, &backend, port, &active_api);
+            }
+        });
+        let send_post = |headers: &str, body: &str| -> String {
+            let mut stream = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+            let raw = format!(
+                "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(raw.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        let no_ct = send_post("", "{}");
+        assert!(no_ct.starts_with("HTTP/1.1 400 "));
+        let text_ct = send_post("Content-Type: text/plain\r\n", "{}");
+        assert!(text_ct.starts_with("HTTP/1.1 400 "));
+        let dup_ct = send_post(
+            "Content-Type: application/json\r\nContent-Type: application/json\r\n",
+            "{}",
+        );
+        assert!(dup_ct.starts_with("HTTP/1.1 400 "));
+        let json_charset = send_post("Content-Type: application/json; charset=utf-8\r\n", "{}");
+        assert!(json_charset.starts_with("HTTP/1.1 400 "));
+        assert!(json_charset.contains("address 파라미터가 필요합니다"));
+        let form_ct = send_post(
+            "Content-Type: application/x-www-form-urlencoded; charset=UTF-8\r\n",
+            "sigungu=11680",
+        );
+        assert!(form_ct.starts_with("HTTP/1.1 400 "));
+        assert!(form_ct.contains("address 파라미터가 필요합니다"));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn strict_same_origin_bool_env_and_content_length_guard() {
+        assert_eq!(parse_bool_env("FLAG", None), Ok(false));
+        assert_eq!(parse_bool_env("FLAG", Some("  ")), Ok(false));
+        assert_eq!(parse_bool_env("FLAG", Some("0")), Ok(false));
+        assert_eq!(parse_bool_env("FLAG", Some("FALSE")), Ok(false));
+        assert_eq!(parse_bool_env("FLAG", Some("1")), Ok(true));
+        assert_eq!(parse_bool_env("FLAG", Some(" True ")), Ok(true));
+        assert_eq!(
+            parse_bool_env("NO_FALLBACK_PROXY", Some("yes")),
+            Err("invalid NO_FALLBACK_PROXY".to_string())
+        );
+
+        assert!(
+            public_upstream_error("기준 주소 조회 실패: fallback_proxy_disabled")
+                .contains("외부 폴백 프록시가 비활성화")
+        );
+
+        let host = "127.0.0.1:8770";
+        assert!(!validate_api_origin_policy(&[], host, true));
+        assert!(!validate_api_origin_policy(
+            &[hdr("Sec-Fetch-Site", "none")],
+            host,
+            true
+        ));
+        assert!(validate_api_origin_policy(
+            &[hdr("Sec-Fetch-Site", "same-origin")],
+            host,
+            true
+        ));
+        assert!(validate_api_origin_policy(
+            &[hdr("Origin", "http://127.0.0.1:8770")],
+            host,
+            true
+        ));
+        assert!(validate_api_origin_policy(
+            &[hdr("Referer", "http://127.0.0.1:8770/compare")],
+            host,
+            true
+        ));
+
+        let server = Server::http(loopback_bind_addr(0)).unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let backend = Arc::new(Backend::with_options(KakaoKey::from_option(None), false));
+        let worker = thread::spawn(move || {
+            let active_api = AtomicUsize::new(0);
+            for _ in 0..2 {
+                let req = server.recv().unwrap();
+                handle_request_with_policy(req, &backend, port, &active_api, true);
+            }
+        });
+
+        let mut unauthenticated = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+        unauthenticated
+            .write_all(
+                format!(
+                    "GET /api/sigungus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut unauth_resp = String::new();
+        unauthenticated.read_to_string(&mut unauth_resp).unwrap();
+        assert!(unauth_resp.starts_with("HTTP/1.1 403 "));
+
+        let mut oversized = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+        oversized
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        oversized
+            .write_all(
+                format!(
+                    "POST /api/search HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 40000\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        let mut oversized_resp = String::new();
+        let mut buf = [0u8; 1024];
+        while !oversized_resp.contains("요청 본문이 너무 큽니다.") {
+            let n = oversized.read(&mut buf).unwrap();
+            assert!(
+                n > 0,
+                "unexpected EOF before 400 response: {oversized_resp}"
+            );
+            oversized_resp.push_str(&String::from_utf8_lossy(&buf[..n]));
+        }
+        assert!(oversized_resp.starts_with("HTTP/1.1 400 "));
+        assert!(oversized_resp.contains("요청 본문이 너무 큽니다."));
+        drop(oversized);
+
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn institution_catalog_route_validates_sigungu_on_get_and_post() {
+        let server = Server::http(loopback_bind_addr(0)).unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let worker = thread::spawn(move || {
+            let backend = Backend::new(KakaoKey::from_option(None));
+            let active_api = AtomicUsize::new(0);
+            for _ in 0..2 {
+                let req = server.recv().unwrap();
+                handle_request_with_policy(req, &backend, port, &active_api, true);
+            }
+        });
+
+        for raw_req in [
+            format!(
+                "GET /api/institution-catalog?sigungu=0 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "POST /api/institution-catalog HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{{\"sigungu\":0}}"
+            ),
+        ] {
+            let mut stream = TcpStream::connect(loopback_bind_addr(port)).unwrap();
+            stream.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 "), "{resp}");
+            assert!(resp.contains("유효한 sigungu 코드가 필요합니다."), "{resp}");
+            assert!(resp.contains("Cache-Control: no-store"), "{resp}");
+        }
+
+        worker.join().unwrap();
     }
 }

@@ -48,7 +48,23 @@
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
 
-  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell};
+  function sharedTargets(raw) {
+    if (!raw) return { targets: [], reason: null };
+    const values = raw.split(",");
+    if (values.length > 20) return { targets: [], reason: "too_many" };
+    const list = [];
+    for (const v of values) {
+      if (!/^\d+:\d+$/.test(v)) return { targets: [], reason: "format" };
+      const [sigunguCode, institutionCode] = v.split(":").map(Number);
+      if (!positive(sigunguCode) || sigunguCode > 4294967295 || !positive(institutionCode)) {
+        return { targets: [], reason: "format" };
+      }
+      list.push({sigunguCode, institutionCode, name: String(institutionCode), type: ""});
+    }
+    return { targets: sanitizeBookmarks(list), reason: null };
+  }
+
+  window.gongikPortfolio = {onSelect: renderDistricts, bookmarkButton, sanitizeBookmarks, sharedTargets, buildShareUrl, copyShareUrl, restoreFromUrl, exportCsv, formatCsv, csvCell};
   if (typeof document === "undefined") return;
 
   const id = key => document.getElementById(key);
@@ -128,15 +144,7 @@
     return b;
   }
 
-  async function post(path, params, signal) {
-    const response = await fetch("/api/" + path, {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(params), signal, cache: "no-store",
-    });
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "기관 자료 조회 실패");
-    return data;
-  }
+  const {requestJson} = window.gongikApi;
 
   function publicState() {
     const tab = document.querySelector('.view-tabs [aria-selected="true"]')?.id.replace(/-tab$/, "") || "commute";
@@ -172,20 +180,6 @@
     return url;
   }
 
-  function sharedTargets(raw) {
-    if (!raw) return [];
-    const values = raw.split(",");
-    if (values.length > 20) return [];
-    const list = [];
-    for (const v of values) {
-      if (!/^\d+:\d+$/.test(v)) return [];
-      const [sigunguCode, institutionCode] = v.split(":").map(Number);
-      if (!positive(sigunguCode) || sigunguCode > 4294967295 || !positive(institutionCode)) return [];
-      list.push({sigunguCode, institutionCode, name: String(institutionCode), type: ""});
-    }
-    return sanitizeBookmarks(list);
-  }
-
   function selectValue(control, value) {
     if (!control || value == null) return;
     if (control.options && ![...control.options].some(o => o.value === value)) return;
@@ -197,17 +191,27 @@
     restored = true;
     const params = new URLSearchParams(window.location.search);
     const state = Object.fromEntries(publicKeys.filter(k => params.has(k)).map(k => [k, params.get(k)]));
+    if (!["commute", "competition", "zone", "portfolio"].includes(state.tab)) delete state.tab;
     const region = id("region-select");
-    if (!state.region) state.region = directory.find(d => String(d.code) === state.sigungu)?.region;
-    if (state.region && region.value !== state.region) {
-      selectValue(region, state.region);
+    const targetRegion = directory.find(d => String(d.code) === state.sigungu)?.region || state.region;
+    const prevRegion = region.value;
+    selectValue(region, targetRegion);
+    if (region.value !== prevRegion) {
       region.dispatchEvent(new Event("change", {bubbles: true}));
     }
+    const prevDistrict = district.value;
     selectValue(district, state.sigungu);
+    if (district.value !== prevDistrict) renderDistricts();
+    let portfolioCapNotice = "";
     if (state.tab === "portfolio") {
-      const list = (state.sigungus || state.sigungu || "").split(",");
-      if (list.length <= 5 && list.every(s => /^\d+$/.test(s) && positive(Number(s)) && Number(s) <= 4294967295)) {
-        for (const s of list) districts.set(s, directory.find(d => String(d.code) === s)?.name || [...district.options].find(o => o.value === s)?.textContent || s);
+      const list = state.sigungus ? state.sigungus.split(",").filter(Boolean) : [];
+      if (list.length > 0 && list.every(s => /^\d+$/.test(s) && positive(Number(s)) && Number(s) <= 4294967295)) {
+        for (const s of list.slice(0, 5)) {
+          districts.set(s, directory.find(d => String(d.code) === s)?.name || [...district.options].find(o => o.value === s)?.textContent || s);
+        }
+        if (list.length > 5) {
+          portfolioCapNotice = "공유 링크의 분석 지역은 최대 5곳까지 지원되어 앞의 5곳만 반영했습니다.";
+        }
       }
       selectValue(id("portfolio-round"), state.round);
       selectValue(id("portfolio-limit"), state.maxMin);
@@ -221,15 +225,20 @@
       window.gongikCommute?.applyPublicState?.(state.field ? {...state, serviceField: state.field} : state);
     }
     if (state.tab) window.gongikTabs.selectTabById(state.tab + "-tab");
+    if (portfolioCapNotice) id("portfolio-status").textContent = portfolioCapNotice;
     if (state.compare) {
-      const shared = sharedTargets(state.compare);
+      const { targets: shared, reason } = sharedTargets(state.compare);
       openCompare(shared);
-      if (!shared.length) id("compare-status").textContent = "비교 링크의 기관 코드 형식을 확인해 주세요.";
+      if (!shared.length) {
+        id("compare-status").textContent = reason === "too_many"
+          ? "비교 링크는 최대 20개 기관까지 지원합니다."
+          : "비교 링크의 기관 코드 형식을 확인해 주세요.";
+      }
     }
   }
 
   function historyButton(item) {
-    const b = window.competition.institutionButton(item.institutionCode, item.name + " · 이력 보기");
+    const b = window.competition.institutionButton(item.institutionCode, item.name + " · 이력 보기", item.name);
     b.setAttribute("aria-label", item.name + " 모집 이력 보기");
     return b;
   }
@@ -247,7 +256,9 @@
     return link;
   }
 
-  const minutes = r => r == null ? "미확인" : r.minutes.toFixed(0) + "분";
+  const minutes = (r, reason) => r != null
+    ? r.minutes.toFixed(0) + "분"
+    : (window.gongikZoneMap?.reasons?.[reason] || "미확인");
   const rate = r => r == null ? "산출 불가" : r.toFixed(2) + ":1";
   const slots = arr => arr.map(s => s.startDate + " · " + s.vacancy + "명" + (s.budae ? " · " + s.budae : "")).join("\n") || "공석 없음";
   const latest = r => r ? r.year + " 접수 · " + r.startDate + " 소집\n1지망 " + rate(r.firstChoiceRate) + " / 2지망 " + rate(r.secondChoiceRate) : "관측 이력 없음";
@@ -261,8 +272,8 @@
       ["유형", i => i.type], ["복무분야 (기관 연간 계획 기준)", i => i.serviceFields.join(" · ") || "미확인"],
       ["2027 티오", i => i.quota2027 + "명"], ["소집일·부대", i => slots(i.slots2027)],
       ["기관 주소", i => i.address || "미확인"], ["실제 근무지", i => i.workplaceNote || "별도 배치 안내 없음"],
-      ["전화", i => i.phone || "미확인"], ["직선거리", route(i => i.distanceM == null ? "미확인" : (i.distanceM / 1000).toFixed(2) + " km")],
-      ["자동차", route(i => minutes(i.car))], ["대중교통", route(i => i.transitReason === "transit_key_missing" ? "키 필요" : minutes(i.transit))],
+      ["전화", i => i.phone || "미확인"], ["직선거리", route(i => i.distanceM == null ? "미확인" : (i.isHqAddress ? "본청 약 " : "") + (i.distanceM / 1000).toFixed(2) + " km")],
+      ["자동차", route(i => (i.isHqAddress && i.car ? "본청 기준 · " : "") + minutes(i.car, i.carReason))], ["대중교통", route(i => i.transitReason === "transit_key_missing" ? "키 필요" : (i.isHqAddress && i.transit ? "본청 기준 · " : "") + minutes(i.transit, i.transitReason))],
       ["최근 1차 경쟁률", i => latest(i.latestRound1)], ["최근 2차 경쟁률", i => latest(i.latestRound2)],
       ["1지망 미달 이력", i => i.observedYears.length ? i.unfilledHistoryCount + "건 · 관측 " + i.observedYears.join(", ") : "관측 이력 없음"],
       ["선발제한", i => i.restrictions.join(" · ") || "표시된 제한 없음"],
@@ -330,7 +341,7 @@
     const params = {targets: targetCsv(list)};
     if (origin.value.trim()) params.address = origin.value.trim();
     try {
-      const data = await post("compare", params, request.signal);
+      const data = await requestJson("/api/compare", {signal: request.signal, body: params});
       if (request.signal.aborted) return;
       renderComparison(data.items, Boolean(params.address));
       id("compare-csv").disabled = !data.items.length;
@@ -344,7 +355,15 @@
   }
 
   function openCompare(targets = null) {
-    viewTargets = targets;
+    viewTargets = Array.isArray(targets)
+      ? targets.filter(Boolean).map((item) => ({
+          institutionCode: item.institutionCode,
+          sigunguCode: item.sigunguCode,
+          name: item.name || String(item.institutionCode),
+          type: typeof item.type === "string" ? item.type : (item.instType || ""),
+        }))
+      : null;
+    id("compare-open")?.setAttribute("aria-expanded", "true");
     if (!dialog.open) dialog.showModal();
     loadComparison();
   }
@@ -359,6 +378,8 @@
     }));
     if (!districts.size) host.append(el("span", "현재 선택한 시·군·구로 분석합니다.", "hint"));
     id("portfolio-add").disabled = districts.has(district.value) || districts.size >= 5 || !district.value;
+    const neighborsBtn = id("portfolio-neighbors");
+    if (neighborsBtn) neighborsBtn.disabled = districts.size >= 5 || !district.value;
   }
 
   function chips(reasons) {
@@ -382,7 +403,8 @@
     fact("2지망 지원", item.observedYears.length ? sum("totalSecondChoice") + "명" : "미관측");
     fact("2027 희망 월", (item.monthMatched ? "일치" : "불일치") + " · " + item.matchingQuota2027 + "명 / 전체 " + item.totalQuota2027 + "명");
     fact("복무분야 (기관 연간 계획)", item.serviceFields.join(" · ") || "미확인");
-    fact("통근", "대중교통 " + minutes(item.transit) + " · 자동차 " + minutes(item.car) + (item.withinCommuteLimit === false ? " · 대중교통 제한 초과" : ""));
+    const commutePrefix = item.isHqAddress && (item.transit || item.car) ? "본청 기준 · " : "";
+    fact("통근", commutePrefix + "대중교통 " + minutes(item.transit, item.transitReason) + " · 자동차 " + minutes(item.car, item.carReason) + (item.withinCommuteLimit === false ? " · 대중교통 제한 초과" : ""));
     root.append(summary, chips(item.insufficientEvidenceReasons));
     if (item.yearEvidence.length) {
       const detail = el("details");
@@ -451,6 +473,7 @@
     const pairs = el("div", null, "portfolio-grid");
     for (const pair of data.recommendedPairs) {
       const a = byCode.get(pair.firstChoiceCode), b = byCode.get(pair.secondChoiceCode);
+      if (!a || !b) continue;
       const box = el("article", null, "card portfolio-pair");
       box.append(el("h3", "1지망 " + a.name + " · 2지망 " + b.name));
       for (const r of pair.rationale) box.append(el("p", r));
@@ -474,6 +497,7 @@
     const request = new AbortController();
     portfolioRequest = request;
     const status = id("portfolio-status");
+    status.className = "status";
     const params = {sigungus: [...districts.keys()].join(",") || district.value,
       round: id("portfolio-round").value, myStack: id("portfolio-stack").value};
     lastPortfolio = null;
@@ -488,12 +512,21 @@
     if (filters.length) params.filters = filters.join(",");
     status.textContent = "같은 회차의 과거 자료와 2027년 공석을 비교하고 있습니다…";
     try {
-      const data = await post("portfolio", params, request.signal);
+      const data = await requestJson("/api/portfolio", {signal: request.signal, body: params});
       if (request.signal.aborted) return;
       renderPortfolio(data);
-      status.textContent = params.round + "차 · " + params.myStack + "스택 · 접수년도 2026~2024 관측 자료" +
-        (data.failedHistoryQueries.length ? " · 조회 실패 " + data.failedHistoryQueries.map(([d,y]) => d + "구역 " + y + "년").join(", ") : "");
-    } catch (err) { if (!request.signal.aborted) status.textContent = err.message; }
+      const dir = window.gongikCommute?.getDirectory?.() || [];
+      const districtLabel = (d) => districts.get(String(d)) || dir.find((item) => item.code === d)?.name || (d + "구역");
+      const stackLabel = id("portfolio-stack").selectedOptions[0]?.textContent || (params.myStack === "3" ? "원천 분류 3" : params.myStack + "스택");
+      status.className = "status";
+      status.textContent = params.round + "차 · " + stackLabel + " · 접수년도 2026~2024 관측 자료" +
+        (data.failedHistoryQueries.length ? " · 조회 실패 " + data.failedHistoryQueries.map(([d,y]) => districtLabel(d) + " " + y + "년").join(", ") : "");
+    } catch (err) {
+      if (!request.signal.aborted) {
+        status.className = "status banner banner-error";
+        status.replaceChildren(el("span", err.message), button("다시 조회", analyze));
+      }
+    }
   }
 
   function exportPortfolioCsv() {
@@ -520,8 +553,16 @@
   }, true);
   id("portfolio-add").addEventListener("click", () => {
     if (district.value && districts.size < 5) {
-      const name = district.selectedOptions[0].textContent, region = id("region-select").value;
-      districts.set(district.value, name.startsWith(region) ? name : region + " " + name);
+      const name = district.selectedOptions[0]?.textContent || "", region = id("region-select").value;
+      if (name) districts.set(district.value, name.startsWith(region) ? name : region + " " + name);
+    }
+    renderDistricts();
+  });
+  id("portfolio-neighbors")?.addEventListener("click", () => {
+    const list = window.gongikZoneMap?.recommendDistricts?.(district.value, 5) || [];
+    for (const entry of list) {
+      if (districts.size >= 5) break;
+      if (!districts.has(entry.code)) districts.set(entry.code, entry.name);
     }
     renderDistricts();
   });
@@ -541,7 +582,15 @@
     else saveBookmarks([]);
     loadComparison();
   });
-  dialog.addEventListener("close", () => { if (!dialog.open) comparisonRequest?.abort(); });
+  dialog.addEventListener("close", () => {
+    id("compare-open")?.setAttribute("aria-expanded", "false");
+    if (!dialog.open) comparisonRequest?.abort();
+  });
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog || (event.clientX === 0 && event.clientY === 0)) return;
+    const box = dialog.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) dialog.close();
+  });
   window.addEventListener("storage", e => {
     if (e.key !== storageKey && e.key !== null) return;
     bookmarks = readBookmarks();

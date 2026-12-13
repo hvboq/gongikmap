@@ -3,7 +3,7 @@ const test = require("node:test");
 
 global.window = {location: new URL("https://example.test/map?address=private&filters=mental#myStack")};
 require("../web/portfolio_compare.js");
-const {csvCell, formatCsv, sanitizeBookmarks, buildShareUrl} = window.gongikPortfolio;
+const {csvCell, formatCsv, sanitizeBookmarks, sharedTargets, buildShareUrl} = window.gongikPortfolio;
 
 test("CSV neutralizes formulas and preserves Korean, quotes and multiline cells", () => {
   for (const s of ["=cmd|foo", "=1+1", "+1", "-1", "@SUM(1)", "\t=1", "  +1", "\x00@x", "\tplain"]) {
@@ -41,4 +41,13 @@ test("calendar and search settings survive public links on each tab", () => {
     const params = new URL(buildShareUrl({...state, myStack: 0, address: "private", filters: ["mental"]})).searchParams;
     assert.deepEqual(Object.fromEntries(params), Object.fromEntries(Object.entries(state).map(([k,v]) => [k, String(v)])));
   }
+});
+
+test("sharedTargets separates >20 limit from format errors and deduplicates", () => {
+  const twentyOne = Array.from({length: 21}, (_, i) => `11680:${i + 1}`).join(",");
+  assert.deepEqual(sharedTargets(twentyOne), {targets: [], reason: "too_many"});
+  assert.deepEqual(sharedTargets("11680:42,BAD"), {targets: [], reason: "format"});
+  const deduped = sharedTargets("11680:42,11650:43,11680:42");
+  assert.equal(deduped.reason, null);
+  assert.deepEqual(deduped.targets.map(t => t.institutionCode), [42, 43]);
 });

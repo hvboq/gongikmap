@@ -27,9 +27,18 @@
   var emptyState = document.getElementById("empty-state");
 
   const calendar = window.competition.calendarControls("commute", refresh);
+  const {requestJson} = window.gongikApi;
   const dateInput = document.getElementById("commute-start-date");
+  const commutePanel = document.getElementById("commute-panel");
   let pendingPublicState;
   let lastSearch;
+  let lastSearchSigungu = "";
+  let lastSearchAddress = "";
+  let lastSearchSignature = "";
+  let commuteDebounce = null;
+  function currentSearchSignature() {
+    return [getSelectedFilters().join(","), String(only2027Input.checked), limitSelect.value].join("|");
+  }
   for (const id of ["commute-budae", "commute-field", "commute-start-date"]) {
     document.getElementById(id).addEventListener("change", () => {
       if (addressInput.value.trim()) refresh();
@@ -37,6 +46,16 @@
   }
 
   function refresh() { form.requestSubmit(searchBtn); }
+  function scheduleCommuteRefresh() {
+    if (!commutePanel || commutePanel.hidden || !(lastSearch || searchController) || !addressInput.value.trim()) return;
+    clearTimeout(commuteDebounce);
+    commuteDebounce = setTimeout(function () {
+      if (!commutePanel.hidden && (lastSearch || searchController) && addressInput.value.trim()) {
+        refresh();
+      }
+    }, 180);
+  }
+  limitSelect.addEventListener("change", scheduleCommuteRefresh);
   function getState() {
     return {region: regionSelect.value, sigungu: sigunguSelect.value, limit: limitSelect.value,
       only2027: only2027Input.checked, ...calendar.values(), startDate: dateInput.value};
@@ -44,8 +63,9 @@
   function applyPublicState(state) {
     if (!allSigungus.length) { pendingPublicState = state; return; }
     const district = allSigungus.find(i => String(i.code) === String(state.sigungu));
-    if (district || state.region) {
-      regionSelect.value = district?.region || state.region;
+    const targetRegion = district?.region || state.region;
+    if (targetRegion && [...regionSelect.options].some(o => o.value === targetRegion)) {
+      regionSelect.value = targetRegion;
       populateSigungusForRegion(regionSelect.value, state.sigungu);
     }
     if (["10","20","30"].includes(String(state.limit))) limitSelect.value = String(state.limit);
@@ -63,7 +83,19 @@
     }
     return {filename: "티오-통근.csv", headers, rows};
   }
-  window.gongikCommute = { getState, applyPublicState, refresh, exportCsvData };
+  window.gongikCommute = {
+    getState,
+    applyPublicState,
+    refresh,
+    onSelect: function () {
+      if ((lastSearch || searchController) && addressInput.value.trim() && currentSearchSignature() !== lastSearchSignature) {
+        refresh();
+      }
+    },
+    exportCsvData,
+    getDirectory: function () { return allSigungus.slice(); },
+    getLastSearch: function () { return lastSearch ? { ...lastSearch, sigunguCode: lastSearchSigungu, originInput: lastSearchAddress } : null; },
+  };
 
   function getSelectedFilters() {
     return filterCheckboxes
@@ -98,11 +130,17 @@
   }
 
   if (only2027Input) {
-    only2027Input.addEventListener("change", syncFilterUI);
+    only2027Input.addEventListener("change", function () {
+      syncFilterUI();
+      scheduleCommuteRefresh();
+    });
   }
 
   filterCheckboxes.forEach(function (cb) {
-    cb.addEventListener("change", syncFilterUI);
+    cb.addEventListener("change", function () {
+      syncFilterUI();
+      scheduleCommuteRefresh();
+    });
   });
 
   if (filterResetBtn) {
@@ -111,6 +149,7 @@
         cb.checked = false;
       });
       syncFilterUI();
+      scheduleCommuteRefresh();
       form.dispatchEvent(new Event("change", { bubbles: true }));
     });
   }
@@ -128,6 +167,10 @@
   function setLoading(isLoading) {
     searchBtn.disabled = sigunguSelect.disabled;
     searchBtn.textContent = isLoading ? "검색 중..." : "검색";
+    var loadingText = document.getElementById("loading-text");
+    if (loadingText) {
+      loadingText.textContent = isLoading ? "기관 좌표를 확인하고 경로를 조회하는 중입니다..." : "";
+    }
     if (isLoading) {
       loadingSection.classList.remove("hidden");
     } else {
@@ -306,6 +349,7 @@
 
   function renderResults(data) {
     lastSearch = data;
+    lastSearchSigungu = sigunguSelect.value;
     const sigunguCode = Number(sigunguSelect.value);
     const bookmark = item => window.gongikPortfolio.bookmarkButton({...item, sigunguCode});
     resultsBody.replaceChildren();
@@ -318,8 +362,16 @@
       const block = document.createElement("article");
       const meta = document.createElement("p");
       meta.textContent = [item.type, item.address || item.workplaceNote, item.phone].filter(Boolean).join(" · ");
+      const restrictEl = document.createElement("span");
+      if (Array.isArray(item.restrictions) && item.restrictions.length > 0) {
+        restrictEl.className = "inst-meta restrict-meta";
+        restrictEl.textContent = "제한: " + item.restrictions.join(" · ");
+      } else {
+        restrictEl.className = "inst-meta restrict-ok";
+        restrictEl.textContent = "선발제한 없음";
+      }
       block.append(window.competition.institutionButton(item.institutionCode, item.name), bookmark(item),
-        ...window.competition.fieldPills(item.serviceFields), meta, ...renderQuota2027Cell(item, data.quota2027Known).childNodes);
+        restrictEl, ...window.competition.fieldPills(item.serviceFields), meta, ...renderQuota2027Cell(item, data.quota2027Known).childNodes);
       unlocatedList.append(block);
     }
 
@@ -373,6 +425,9 @@
     summarySection.classList.remove("hidden");
 
     if (items.length === 0) {
+      emptyState.textContent = unlocated.length > 0
+        ? "확정 좌표가 있는 기관은 없으며, 아래 위치 미확정 · 별도 배정 기관에서 공석을 확인하세요."
+        : "조건에 맞는 기관이 없습니다.";
       emptyState.classList.remove("hidden");
     } else {
       emptyState.classList.add("hidden");
@@ -425,16 +480,17 @@
 
       // 전화
       var phoneTd = makeCell("전화");
-      if (item.phone) {
+      var dial = item.phone ? item.phone.replace(/[^0-9+*#-]/g, "") : "";
+      if (item.phone && /[0-9]/.test(dial)) {
         var link = document.createElement("a");
         link.className = "phone-link";
-        link.href = "tel:" + item.phone.replace(/[^0-9+*#-]/g, "");
+        link.href = "tel:" + dial;
         link.textContent = item.phone;
         phoneTd.appendChild(link);
       } else {
         var noPhone = document.createElement("span");
         noPhone.className = "muted";
-        noPhone.textContent = "-";
+        noPhone.textContent = item.phone || "-";
         phoneTd.appendChild(noPhone);
       }
       tr.appendChild(phoneTd);
@@ -505,30 +561,32 @@
   }
 
   sigunguSelect.addEventListener("change", () => {
+    clearTimeout(commuteDebounce);
     searchSequence++;
     searchController?.abort();
     searchController = null;
     lastSearch = null;
+    lastSearchSigungu = "";
+    lastSearchSignature = "";
     setLoading(false);
+    calendar.render([], []);
     for (const section of [summarySection, resultsSection, odsayBanner, emptyState]) section.classList.add("hidden");
     document.getElementById("unlocated-section").hidden = true;
     clearError();
   });
 
   function loadSigungus() {
-    fetch("/api/sigungus")
-      .then(function (resp) {
-        return resp.json().then(function (body) {
-          return { ok: resp.ok, body: body };
-        });
-      })
-      .then(function (res) {
-        if (!res.ok || !res.body || !Array.isArray(res.body.items)) {
-          throw new Error(
-            (res.body && res.body.error) || "지역 목록을 불러오지 못했습니다."
-          );
+    var regionError = document.getElementById("region-error");
+    if (regionError) {
+      regionError.classList.add("hidden");
+      regionError.replaceChildren();
+    }
+    requestJson("/api/sigungus")
+      .then(function (data) {
+        if (!Array.isArray(data.items)) {
+          throw new Error("지역 목록을 불러오지 못했습니다.");
         }
-        allSigungus = res.body.items.map(function (item) {
+        allSigungus = data.items.map(function (item) {
           var region = item.region;
           var subName = item.subName;
           if (!region && item.name) {
@@ -545,8 +603,8 @@
         });
 
         var regions =
-          Array.isArray(res.body.regions) && res.body.regions.length > 0
-            ? res.body.regions.slice()
+          Array.isArray(data.regions) && data.regions.length > 0
+            ? data.regions.slice()
             : [];
         if (regions.length === 0) {
           allSigungus.forEach(function (item) {
@@ -585,7 +643,15 @@
         sigunguSelect.replaceChildren(new Option("불러오기 실패", ""));
         window.gongikPortfolio.restoreFromUrl();
         var regionError = document.getElementById("region-error");
-        regionError.textContent = err.message || "지역 목록을 불러오지 못했습니다.";
+        var retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "secondary-action";
+        retryBtn.textContent = "다시 시도";
+        retryBtn.addEventListener("click", loadSigungus);
+        regionError.replaceChildren(
+          document.createTextNode(err.message || "지역 목록을 불러오지 못했습니다."),
+          retryBtn
+        );
         regionError.classList.remove("hidden");
       });
   }
@@ -593,6 +659,7 @@
   form.addEventListener("submit", function (event) {
     if (event.defaultPrevented) return;
     event.preventDefault();
+    clearTimeout(commuteDebounce);
     var sequence = ++searchSequence;
     if (searchController) {
       searchController.abort();
@@ -615,28 +682,17 @@
       return;
     }
 
+    lastSearchSignature = currentSearchSignature();
     searchController = new AbortController();
     setLoading(true);
-    fetch("/api/search", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({...getState(), address, filters: getSelectedFilters()}),
+    requestJson("/api/search", {
+      body: {...getState(), address, filters: getSelectedFilters()},
       signal: searchController.signal
     })
-      .then(function (resp) {
-        return resp.json().then(function (body) {
-          return { ok: resp.ok, status: resp.status, body: body };
-        });
-      })
-      .then(function (res) {
+      .then(function (data) {
         if (sequence !== searchSequence) return;
-        if (!res.ok) {
-          throw new Error(
-            (res.body && res.body.error) ||
-              "검색 요청에 실패했습니다 (HTTP " + res.status + ")."
-          );
-        }
-        renderResults(res.body);
+        lastSearchAddress = address;
+        renderResults(data);
       })
       .catch(function (err) {
         if (sequence !== searchSequence || (err && err.name === "AbortError")) return;

@@ -16,7 +16,7 @@ pub(crate) fn geocode_origin(
 ) -> Result<GeocodedPoint, SearchError> {
     backend
         .geocode_origin(address)
-        .map_err(|_| SearchError::Upstream("출발지 주소 조회에 실패했습니다.".into()))?
+        .map_err(|e| SearchError::Upstream(format!("기준 주소 조회 실패: {e}")))?
         .ok_or_else(|| SearchError::BadRequest("출발지 주소를 찾을 수 없습니다.".into()))
 }
 
@@ -98,10 +98,14 @@ pub(crate) fn parse_publictraffic_detail(
     body: &str,
 ) -> Result<Option<TransitDetail>, &'static str> {
     let data: Value = serde_json::from_str(body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?;
-    match data["status"].as_str() {
-        Some("NO_RESULTS") => return Ok(None),
-        Some("OK") | None => (),
-        _ => return Err(TRANSIT_REASON_UPSTREAM_ERROR),
+    match data.get("status") {
+        Some(status) => match status.as_str() {
+            Some("NO_RESULTS") => return Ok(None),
+            Some("OK") => (),
+            _ => return Err(TRANSIT_REASON_UPSTREAM_ERROR),
+        },
+        None if data.get("routes").is_some_and(Value::is_array) => (),
+        None => return Err(TRANSIT_REASON_UPSTREAM_ERROR),
     }
     let Some((seconds, route)) = list(&data["routes"])
         .iter()
@@ -148,7 +152,10 @@ pub(crate) fn parse_publictraffic_detail(
                     .iter()
                     .map(|v| VehicleInfo {
                         name: label(&v["name"]).into(),
-                        vehicle_type: label(v.get("vehicleType").unwrap_or(&v["type"])).into(),
+                        vehicle_type: Some(label(&v["vehicleType"]))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| label(&v["type"]))
+                            .into(),
                     })
                     .collect(),
                 start_stop: stops.first().cloned(),
@@ -171,7 +178,10 @@ pub(crate) fn parse_publictraffic_detail(
 pub(crate) fn parse_car_detail(body: &str) -> Result<Option<CarDetail>, serde_json::Error> {
     let data: Value = serde_json::from_str(body)?;
     let route = &data["routes"][0];
-    if route["result_code"].as_i64().is_some_and(|c| c != 0) {
+    if route
+        .get("result_code")
+        .is_some_and(crate::service::car_result_failed)
+    {
         return Ok(None);
     }
     let (Some(seconds), Some(meters)) = (
@@ -289,6 +299,21 @@ pub(crate) struct RouteDetailResponse {
     car_reason: Option<&'static str>,
 }
 
+fn resolve_dest_point(
+    backend: &Backend,
+    lookup_by_code: bool,
+    clean: &str,
+) -> Result<Option<GeocodedPoint>, String> {
+    match clean {
+        "" => Ok(None),
+        _ if lookup_by_code => backend.geocode(clean),
+        _ => match backend.cached_geocode(clean) {
+            Some(cached) => Ok(cached),
+            None => backend.geocode_origin(clean),
+        },
+    }
+}
+
 pub(crate) fn detail(
     backend: &Backend,
     params: &HashMap<String, String>,
@@ -298,7 +323,8 @@ pub(crate) fn detail(
         sigungu,
         mut dest,
     } = parse_request(params)?;
-    if dest.address.is_empty() {
+    let lookup_by_code = dest.address.is_empty();
+    if lookup_by_code {
         let district = sigungu.unwrap();
         let code = dest.code.unwrap();
         let list = backend.fetch_institutions(district);
@@ -311,18 +337,27 @@ pub(crate) fn detail(
             .as_ref()
             .is_none_or(|i| i.address.as_deref().unwrap_or_default().trim().is_empty())
         {
-            let fallback = fetch_slots(backend, district)?;
-            if let Some(i) = fallback
-                .into_iter()
-                .filter_map(|s| s.institution)
-                .find(|i| i.institution_code == code)
-            {
-                inst = Some(i);
+            match fetch_slots(backend, district) {
+                Ok(fallback) => {
+                    if let Some(i) = fallback
+                        .into_iter()
+                        .filter_map(|s| s.institution)
+                        .find(|i| i.institution_code == code)
+                    {
+                        if inst.is_none()
+                            || !i.address.as_deref().unwrap_or_default().trim().is_empty()
+                        {
+                            inst = Some(i);
+                        }
+                    }
+                }
+                Err(err) if inst.is_none() && !lookup_failed => return Err(err),
+                Err(_) => (),
             }
         }
         let inst = inst.ok_or_else(|| {
             if lookup_failed {
-                SearchError::Upstream("기관 목록을 확인할 수 없습니다.".into())
+                SearchError::Upstream("기관 목록 조회 실패".into())
             } else {
                 SearchError::BadRequest("시·군·구에서 기관을 찾을 수 없습니다.".into())
             }
@@ -341,7 +376,8 @@ pub(crate) fn detail(
         y: pt.y,
     };
     let clean = clean_geocode_address(&dest.address);
-    let dest_point = backend.geocode(clean);
+    // Only institution addresses fetched by the server belong in the shared geocoding cache.
+    let dest_point = resolve_dest_point(backend, lookup_by_code, clean);
     let mut response = RouteDetailResponse {
         origin,
         destination: dest,
@@ -357,10 +393,12 @@ pub(crate) fn detail(
         Ok(Some(point)) => point,
         result => {
             response.reason = Some(
-                if result.is_err() {
-                    "기관 위치 조회에 실패했습니다."
-                } else {
-                    "확인할 수 있는 근무지 주소가 없습니다."
+                match result {
+                    Err(ref e) if e == crate::service::FALLBACK_PROXY_DISABLED_ERR => {
+                        "카카오 REST 키가 설정되지 않았고 외부 폴백 프록시가 비활성화되어 위치를 조회할 수 없습니다."
+                    }
+                    Err(_) => "기관 위치 조회에 실패했습니다.",
+                    Ok(_) => "확인할 수 있는 근무지 주소가 없습니다.",
                 }
                 .into(),
             );
@@ -510,5 +548,79 @@ mod tests {
         assert!(parse_car_detail(r#"{"routes":[{"result_code":103}]}"#)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn route_detail_reuses_public_geocode_cache_read_only() {
+        let backend = Backend::new(crate::service::KakaoKey::from_option(None));
+        let pt = GeocodedPoint {
+            x: 127.03,
+            y: 37.5,
+            address: "서울 강남구 공개 주소".into(),
+        };
+        backend.insert_geocode_memo("공개 기관 주소", Some(pt.clone()));
+        assert_eq!(
+            resolve_dest_point(&backend, false, "공개 기관 주소").unwrap(),
+            Some(pt)
+        );
+        backend.insert_geocode_memo("미확인 기관", None);
+        assert_eq!(
+            resolve_dest_point(&backend, false, "미확인 기관").unwrap(),
+            None
+        );
+        assert_eq!(resolve_dest_point(&backend, false, "").unwrap(), None);
+    }
+
+    #[test]
+    fn route_detail_rejects_error_payloads_and_handles_null_vehicle_type() {
+        for err_json in [
+            r#"{"status":"ERROR"}"#,
+            r#"{"status":500,"routes":[]}"#,
+            r#"{"code":-1,"msg":"bad key"}"#,
+        ] {
+            assert!(matches!(
+                parse_publictraffic_detail(err_json),
+                Err(TRANSIT_REASON_UPSTREAM_ERROR)
+            ));
+        }
+
+        let null_vtype = json!({
+            "status": "OK",
+            "routes": [{
+                "properties": {"totalTime": 120, "fare": {"value": 1400}, "transfers": 0},
+                "steps": [{
+                    "properties": {
+                        "type": "BUS",
+                        "vehicles": [{"name": "146", "vehicleType": null, "type": "간선"}]
+                    }
+                }]
+            }]
+        });
+        let parsed = parse_publictraffic_detail(&null_vtype.to_string())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.steps[0].vehicles[0].vehicle_type, "간선");
+
+        assert!(parse_car_detail(r#"{"routes":[{"result_code":"104"}]}"#)
+            .unwrap()
+            .is_none());
+        let ok_zero_str = r#"{"routes":[{"result_code":"0","summary":{"duration":600,"distance":2000},"sections":[]}]}"#;
+        let ok_zero_float = r#"{"routes":[{"result_code":0.0,"summary":{"duration":600,"distance":2000},"sections":[]}]}"#;
+        assert_eq!(
+            parse_car_detail(ok_zero_str)
+                .unwrap()
+                .unwrap()
+                .summary
+                .minutes,
+            10.0
+        );
+        assert_eq!(
+            parse_car_detail(ok_zero_float)
+                .unwrap()
+                .unwrap()
+                .summary
+                .minutes,
+            10.0
+        );
     }
 }

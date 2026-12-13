@@ -5,8 +5,8 @@ use serde::Serialize;
 use crate::route_detail::geocode_origin;
 use crate::service::{
     aggregate_2027_mob, clean_geocode_address, extract_restrictions, haversine_m, is_restricted_by,
-    parallel_map, route_result, workplace_note, Backend, CarRoute, GeocodedPoint, MobSlot2027,
-    ProfileFilter, RawNextMobSlot, SearchError, TransitRoute, TRANSIT_REASON_KEY_MISSING,
+    parallel_map, route_result, workplace_note, Backend, BudaeFilter, CarRoute, GeocodedPoint,
+    MobSlot2027, ProfileFilter, RawNextMobSlot, SearchError, TransitRoute,
 };
 
 const ROUTE_BUDGET: usize = 36;
@@ -42,18 +42,23 @@ struct Query<'a> {
     max_minutes: u32,
     filters: Vec<ProfileFilter>,
     month: Option<u32>,
-    budae: &'a str,
+    budae: BudaeFilter,
     service_field: &'a str,
 }
 
 impl<'a> Query<'a> {
     fn parse(params: &'a Params) -> Result<Self, SearchError> {
-        let get = |k: &str| params.get(k).map(|s| s.trim());
+        let get = |k: &str| params.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
         let address = required_address(params)?;
         let mut sigungus = Vec::new();
         let bad_districts =
             || SearchError::BadRequest("서로 다른 시·군·구 코드 1~6개가 필요합니다.".into());
-        for part in get("sigungus").unwrap_or("").split(',') {
+        for part in params
+            .get("sigungus")
+            .map(|s| s.trim())
+            .unwrap_or("")
+            .split(',')
+        {
             let code = part
                 .trim()
                 .parse::<u32>()
@@ -88,12 +93,17 @@ impl<'a> Query<'a> {
                 ))
             }
         };
-        let budae = get("budae").unwrap_or("all");
-        if !matches!(budae, "all" | "nonsan" | "other" | "none") {
-            return Err(SearchError::BadRequest(
-                "부대 구분이 올바르지 않습니다.".into(),
-            ));
-        }
+        let budae = match get("budae").unwrap_or("all") {
+            "all" => BudaeFilter::All,
+            "nonsan" => BudaeFilter::Nonsan,
+            "other" => BudaeFilter::Other,
+            "none" => BudaeFilter::Unspecified,
+            _ => {
+                return Err(SearchError::BadRequest(
+                    "부대 구분이 올바르지 않습니다.".into(),
+                ))
+            }
+        };
         Ok(Self {
             address,
             sigungus,
@@ -112,11 +122,9 @@ pub(crate) fn fetch_slots(
     backend: &Backend,
     district: u32,
 ) -> Result<Vec<RawNextMobSlot>, SearchError> {
-    backend.fetch_next_mob(district).map_err(|_| {
-        SearchError::Upstream(format!(
-            "{district} 시·군·구의 소집 계획을 읽을 수 없습니다."
-        ))
-    })
+    backend
+        .fetch_next_mob(district)
+        .map_err(|e| SearchError::Upstream(format!("2027 티오 목록 조회 실패: {e}")))
 }
 
 #[derive(Clone, Serialize)]
@@ -159,6 +167,8 @@ struct ZoneItem {
     car_reason: Option<String>,
     budget_skipped: bool,
     reason: Option<&'static str>,
+    #[serde(skip)]
+    month_totals: [u32; 12],
 }
 
 impl ZoneItem {
@@ -173,26 +183,35 @@ impl ZoneItem {
     }
 }
 
+type SlotKey = (String, u32, Option<String>);
+
 fn eligible(
     districts: Vec<(District, Vec<RawNextMobSlot>)>,
     q: &Query,
 ) -> (Vec<ZoneItem>, [u32; 12]) {
     let mut items: Vec<ZoneItem> = Vec::new();
     let mut seen = HashMap::<u64, usize>::new();
-    let mut months = [0u32; 12];
+    let mut prior_slots: HashMap<u64, HashMap<SlotKey, usize>> = HashMap::new();
     for (d, rows) in districts {
         for (inst, _, slots) in aggregate_2027_mob(rows) {
             if q.filters.iter().any(|&f| is_restricted_by(&inst, f)) {
                 continue;
             }
+            let mut district_counts: HashMap<SlotKey, usize> = HashMap::new();
             let mut matches = Vec::new();
+            let mut inst_months = [0u32; 12];
             for slot in slots {
-                let unit = match slot.budae.as_deref() {
-                    None => "none",
-                    Some(b) if b.contains("육군훈련소") || b.contains("논산") => "nonsan",
-                    _ => "other",
-                };
-                if q.budae != "all" && q.budae != unit {
+                if inst.institution_code != 0 {
+                    let key = (slot.start_date.clone(), slot.vacancy, slot.budae.clone());
+                    let occ = district_counts.entry(key.clone()).or_insert(0);
+                    *occ += 1;
+                    if let Some(prev) = prior_slots.get(&inst.institution_code) {
+                        if *occ <= prev.get(&key).copied().unwrap_or(0) {
+                            continue;
+                        }
+                    }
+                }
+                if !q.budae.matches(slot.budae.as_deref()) {
                     continue;
                 }
                 let month = slot
@@ -201,7 +220,7 @@ fn eligible(
                     .and_then(|m| m.parse::<u32>().ok())
                     .filter(|m| (1..=12).contains(m));
                 if let Some(m) = month {
-                    let total = &mut months[(m - 1) as usize];
+                    let total = &mut inst_months[(m - 1) as usize];
                     *total = total.saturating_add(slot.vacancy);
                 }
                 if q.month.is_some() && q.month != month {
@@ -213,34 +232,48 @@ fn eligible(
                     slot,
                 });
             }
-            if matches.is_empty() {
+            if inst.institution_code != 0 {
+                let entry = prior_slots.entry(inst.institution_code).or_default();
+                for (k, occ) in district_counts {
+                    let best = entry.entry(k).or_insert(0);
+                    *best = (*best).max(occ);
+                }
+            }
+            if matches.is_empty() && inst_months == [0; 12] {
                 continue;
             }
-            let idx = seen
-                .get(&inst.institution_code)
-                .copied()
-                .unwrap_or_else(|| {
-                    let idx = items.len();
-                    if inst.institution_code != 0 {
-                        seen.insert(inst.institution_code, idx);
-                    }
-                    let restrictions = extract_restrictions(&inst);
-                    let address = inst.address.unwrap_or_default();
-                    let note = workplace_note(&address).map(str::to_owned);
-                    items.push(ZoneItem {
-                        institution_code: inst.institution_code,
-                        sigungu_code: d.code,
-                        sigungu_name: d.name.clone(),
-                        name: inst.name,
-                        inst_type: inst.inst_type,
-                        workplace_note: note,
-                        address,
-                        restrictions,
-                        ..Default::default()
-                    });
-                    idx
+            let existing = (inst.institution_code != 0)
+                .then(|| seen.get(&inst.institution_code).copied())
+                .flatten();
+            let idx = existing.unwrap_or_else(|| {
+                let idx = items.len();
+                if inst.institution_code != 0 {
+                    seen.insert(inst.institution_code, idx);
+                }
+                let restrictions = extract_restrictions(&inst);
+                let address = inst.address.unwrap_or_default();
+                let note = workplace_note(&address).map(str::to_owned);
+                items.push(ZoneItem {
+                    institution_code: inst.institution_code,
+                    sigungu_code: d.code,
+                    sigungu_name: d.name.clone(),
+                    name: inst.name,
+                    inst_type: inst.inst_type,
+                    workplace_note: note,
+                    address,
+                    restrictions,
+                    ..Default::default()
                 });
+                idx
+            });
             let item = &mut items[idx];
+            if existing.is_some() && item.slots_2027.is_empty() && !matches.is_empty() {
+                item.sigungu_code = d.code;
+                item.sigungu_name = d.name.clone();
+            }
+            for (dst, src) in item.month_totals.iter_mut().zip(inst_months) {
+                *dst = dst.saturating_add(src);
+            }
             item.quota_2027 = matches
                 .iter()
                 .map(|s| s.slot.vacancy)
@@ -252,7 +285,18 @@ fn eligible(
         item.slots_2027
             .sort_by(|a, b| a.slot.start_date.cmp(&b.slot.start_date));
     }
+    let months = summarize_months(&items);
     (items, months)
+}
+
+fn summarize_months(items: &[ZoneItem]) -> [u32; 12] {
+    let mut months = [0u32; 12];
+    for item in items {
+        for (dst, src) in months.iter_mut().zip(item.month_totals) {
+            *dst = dst.saturating_add(src);
+        }
+    }
+    months
 }
 
 fn attach_fields(backend: &Backend, mut item: ZoneItem) -> ZoneItem {
@@ -335,16 +379,42 @@ fn select_routes(
     (checked, unchecked)
 }
 
-fn attach_route(backend: &Backend, mode: Mode, [ox, oy]: [f64; 2], item: &mut ZoneItem) {
-    let [dx, dy] = item.point.expect("located routing candidate");
+fn apply_warmed_routes(backend: &Backend, origin: [f64; 2], mode: Mode, items: &mut [ZoneItem]) {
+    let dests: Vec<[f64; 2]> = items.iter().filter_map(|i| i.point).collect();
+    if dests.is_empty() {
+        return;
+    }
     match mode {
         Mode::Transit => {
-            (item.transit, item.transit_reason) = backend.fetch_transit_cached(ox, oy, dx, dy)
+            let routes = backend.warm_transit_routes(origin, &dests);
+            for item in items {
+                if let Some([dx, dy]) = item.point {
+                    let key = crate::service::QuantizedRouteKey::new(
+                        [origin[0], origin[1], dx, dy],
+                        true,
+                    );
+                    if let Some((transit, reason)) = routes.get(&key) {
+                        item.transit = transit.clone();
+                        item.transit_reason = reason.clone();
+                    }
+                }
+            }
         }
         Mode::Car => {
-            let (car, reason) = route_result(backend.fetch_car_cached(ox, oy, dx, dy));
-            item.car = car;
-            item.car_reason = reason.map(str::to_owned);
+            let routes = backend.warm_car_routes(origin, &dests);
+            for item in items {
+                if let Some([dx, dy]) = item.point {
+                    let key = crate::service::QuantizedRouteKey::new(
+                        [origin[0], origin[1], dx, dy],
+                        false,
+                    );
+                    if let Some(res) = routes.get(&key) {
+                        let (car, reason) = route_result(res.clone());
+                        item.car = car;
+                        item.car_reason = reason.map(str::to_owned);
+                    }
+                }
+            }
         }
     }
 }
@@ -394,6 +464,7 @@ pub(crate) struct CommuteZoneResponse {
     over_cutoff_count: usize,
     transit_key_missing: bool,
     month_summary_2027: [u32; 12],
+    available_service_fields: Vec<String>,
     within_cutoff_items: Vec<ZoneItem>,
     hq_items: Vec<ZoneItem>,
     route_unavailable_items: Vec<ZoneItem>,
@@ -431,13 +502,18 @@ pub(crate) fn search(
     })
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;
-    let (mut items, months) = eligible(rows, &q);
+    let (mut items, mut months) = eligible(rows, &q);
+    let mut prefilter_fields = Vec::new();
     if !q.service_field.is_empty() {
-        items = parallel_map(items, |i| attach_fields(backend, i))
-            .into_iter()
-            .filter(|i| i.service_fields.iter().any(|f| f.contains(q.service_field)))
+        items = parallel_map(items, |i| attach_fields(backend, i));
+        prefilter_fields = items
+            .iter()
+            .flat_map(|i| i.service_fields.iter().cloned())
             .collect();
+        items.retain(|i| i.service_fields.iter().any(|f| f.contains(q.service_field)));
+        months = summarize_months(&items);
     }
+    items.retain(|i| i.quota_2027 > 0 && !i.slots_2027.is_empty());
     let addresses: HashSet<_> = items
         .iter()
         .map(|i| clean_geocode_address(&i.address))
@@ -452,36 +528,24 @@ pub(crate) fn search(
     .collect();
     let buckets = locate(items, &origin, &coords);
     let candidate_count = buckets.confirmed.len();
-    let (checked, mut unavailable) = select_routes(
+    let (mut checked, mut unavailable) = select_routes(
         buckets.confirmed,
         &q.sigungus,
         i64::from(q.max_minutes) * 1150,
     );
     let route_checked_count = checked.len();
     let o = [origin.x, origin.y];
-    let check = |mut i: ZoneItem| {
-        attach_route(backend, q.mode, o, &mut i);
-        if i.transit_reason.as_deref() == Some(TRANSIT_REASON_KEY_MISSING) {
-            attach_route(backend, Mode::Car, o, &mut i);
-        }
-        i
-    };
-    let (mut within, over_cutoff_count) = rank(
-        parallel_map(checked, check),
-        q.mode,
-        q.max_minutes,
-        &mut unavailable,
-    );
+    apply_warmed_routes(backend, o, q.mode, &mut checked);
+    if q.mode == Mode::Transit && !backend.has_kakao_key() {
+        apply_warmed_routes(backend, o, Mode::Car, &mut checked);
+    }
+    let (mut within, over_cutoff_count) = rank(checked, q.mode, q.max_minutes, &mut unavailable);
     let rest = within.split_off(SECONDARY_BUDGET.min(within.len()));
-    within = parallel_map(within, |mut i| {
-        attach_route(backend, q.mode.secondary(), o, &mut i);
-        if q.service_field.is_empty() {
-            attach_fields(backend, i)
-        } else {
-            i
-        }
-    });
+    apply_warmed_routes(backend, o, q.mode.secondary(), &mut within);
     within.extend(rest);
+    if q.service_field.is_empty() {
+        within = parallel_map(within, |i| attach_fields(backend, i));
+    }
     let mut hq = buckets.hq;
     hq.sort_by_key(ZoneItem::distance_key);
     let mut extra_hq = hq.split_off(HQ_ROUTE_BUDGET.min(hq.len()));
@@ -489,7 +553,24 @@ pub(crate) fn search(
         i.budget_skipped = true;
         i.reason = Some("budget_skipped");
     }
-    let mut hq = parallel_map(hq, check);
+    apply_warmed_routes(backend, o, q.mode, &mut hq);
+    if q.mode == Mode::Transit && !backend.has_kakao_key() {
+        apply_warmed_routes(backend, o, Mode::Car, &mut hq);
+    }
+    if q.service_field.is_empty() {
+        hq = parallel_map(hq, |i| attach_fields(backend, i));
+    }
+    let mut available_service_fields: Vec<String> = prefilter_fields
+        .into_iter()
+        .chain(
+            within
+                .iter()
+                .chain(hq.iter())
+                .flat_map(|i| i.service_fields.iter().cloned()),
+        )
+        .collect();
+    available_service_fields.sort();
+    available_service_fields.dedup();
     hq.extend(extra_hq);
     Ok(CommuteZoneResponse {
         origin_label: origin.address,
@@ -502,6 +583,7 @@ pub(crate) fn search(
         over_cutoff_count,
         transit_key_missing: !backend.has_kakao_key(),
         month_summary_2027: months,
+        available_service_fields,
         within_cutoff_items: within,
         hq_items: hq,
         route_unavailable_items: unavailable,
@@ -728,5 +810,91 @@ mod tests {
         assert!(b.hq[0].is_hq_address);
         assert_eq!(b.hq[0].workplace_note.as_deref(), Some("근무지: 학교"));
         assert!(b.unlocated.iter().all(|i| i.point.is_none()));
+    }
+
+    #[test]
+    fn month_totals_survive_month_filter_until_service_field_pruning() {
+        let p = crate::parse_query("address=A&sigungus=1&month=3");
+        let q = Query::parse(&p).unwrap();
+        let rows = vec![
+            row(1, "a", "2027-03-02", 2, None),
+            row(2, "b", "2027-06-15", 4, None),
+        ];
+        let (mut items, months) = eligible(
+            vec![(
+                District {
+                    code: 1,
+                    name: "구".into(),
+                },
+                rows,
+            )],
+            &q,
+        );
+        assert_eq!(items.len(), 2);
+        assert_eq!((months[2], months[5]), (2, 4));
+        items.retain(|i| i.institution_code == 1);
+        let filtered_months = summarize_months(&items);
+        assert_eq!((filtered_months[2], filtered_months[5]), (2, 0));
+        items.retain(|i| i.quota_2027 > 0 && !i.slots_2027.is_empty());
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn month_filtered_multi_district_reattributes_sigungu_and_dedups_shared_slots() {
+        let p = crate::parse_query("address=A&sigungus=1,2&month=5&budae=nonsan");
+        let q = Query::parse(&p).unwrap();
+        let a = District {
+            code: 1,
+            name: "강남구".into(),
+        };
+        let b = District {
+            code: 2,
+            name: "서초구".into(),
+        };
+        let (items, months) = eligible(
+            vec![
+                (
+                    a,
+                    vec![row(99, "shared", "2027-01-10", 1, Some("육군훈련소"))],
+                ),
+                (
+                    b,
+                    vec![
+                        row(99, "shared", "2027-05-10", 2, Some("육군훈련소(논산)")),
+                        row(99, "shared", "2027-05-10", 2, Some("육군훈련소(논산)")),
+                    ],
+                ),
+            ],
+            &q,
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].sigungu_code, 2);
+        assert_eq!(items[0].sigungu_name, "서초구");
+        assert_eq!((items[0].quota_2027, months[0], months[4]), (4, 1, 4));
+
+        // 서로 다른 구 응답에 동일 슬롯이 중복 포함되면 1회만 합산
+        let (deduped, deduped_months) = eligible(
+            vec![
+                (
+                    District {
+                        code: 1,
+                        name: "강남구".into(),
+                    },
+                    vec![row(77, "dup", "2027-05-10", 3, None)],
+                ),
+                (
+                    District {
+                        code: 2,
+                        name: "서초구".into(),
+                    },
+                    vec![row(77, "dup", "2027-05-10", 3, None)],
+                ),
+            ],
+            &Query::parse(&crate::parse_query(
+                "address=A&sigungus=1,2&budae=%20all%20",
+            ))
+            .unwrap(),
+        );
+        assert_eq!((deduped[0].quota_2027, deduped_months[4]), (3, 3));
     }
 }

@@ -50,6 +50,7 @@ struct Query {
 
 impl Query {
     fn parse(p: &Params) -> Result<Self> {
+        let opt = |key| p.get(key).map(|s| s.trim()).filter(|s| !s.is_empty());
         let districts = if let Some(raw) = p.get("sigungus") {
             let values = csv_numbers("sigungus", raw, 1..=u32::MAX)?;
             if values.len() > 5 || values.iter().collect::<HashSet<_>>().len() != values.len() {
@@ -65,19 +66,13 @@ impl Query {
         };
         Ok(Self {
             districts,
-            round: number("round", p.get("round").map_or("1", String::as_str), 1..=2)?,
-            stack: number(
-                "myStack",
-                p.get("myStack").map_or("0", String::as_str),
-                0..=3,
-            )? as usize,
-            months: p
-                .get("months")
+            round: number("round", opt("round").unwrap_or("1"), 1..=2)?,
+            stack: number("myStack", opt("myStack").unwrap_or("0"), 0..=3)? as usize,
+            months: opt("months")
                 .map(|s| csv_numbers("months", s, 1..=12))
                 .transpose()?
                 .unwrap_or_default(),
-            max_minutes: p
-                .get("maxTransitMin")
+            max_minutes: opt("maxTransitMin")
                 .map(|s| number("maxTransitMin", s, 15..=120))
                 .transpose()?,
             filters: ProfileFilter::parse_csv(p.get("filters").map_or("", String::as_str))
@@ -120,9 +115,8 @@ fn targets(p: &Params) -> Result<Vec<Target>> {
 fn rows<T: DeserializeOwned>(backend: &Backend, path: &str) -> Result<Vec<T>> {
     let body = backend
         .get_text_with_retry(&format!("{GOV}/{path}"), false)
-        .map_err(|_| SearchError::Upstream("기관 모집 자료 조회 실패".into()))?;
-    serde_json::from_str(&body)
-        .map_err(|_| SearchError::Upstream("기관 모집 자료 형식 오류".into()))
+        .map_err(|_| SearchError::Upstream("모집 자료 조회 실패".into()))?;
+    serde_json::from_str(&body).map_err(|_| SearchError::Upstream("모집 자료 형식 오류".into()))
 }
 
 #[derive(Clone, Serialize)]
@@ -172,7 +166,7 @@ impl Institution {
     }
 }
 
-struct Openings {
+pub(crate) struct Openings {
     district_name: String,
     institutions: Vec<(RawInstitution, u32, Vec<MobSlot2027>)>,
 }
@@ -180,7 +174,7 @@ struct Openings {
 fn openings(backend: &Backend, district: u32) -> Result<Openings> {
     let data = backend
         .fetch_next_mob(district)
-        .map_err(|_| SearchError::Upstream("기관 소집 계획 조회 실패".into()))?;
+        .map_err(|_| SearchError::Upstream("2027 티오 목록 조회 실패".into()))?;
     let district_name = data
         .iter()
         .find_map(|r| r.sigungu.as_ref().map(|s| s.name.clone()))
@@ -191,25 +185,99 @@ fn openings(backend: &Backend, district: u32) -> Result<Openings> {
     })
 }
 
-fn fields(backend: &Backend, code: u64) -> Vec<String> {
-    backend
-        .fetch_year_plans_cached(code)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.service_field_name.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect()
-}
-
 #[derive(Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Commute {
     distance_m: Option<i64>,
     car: Option<CarRoute>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    car_reason: Option<&'static str>,
     transit: Option<TransitRoute>,
     transit_reason: Option<String>,
+}
+
+fn resolve_optional_origin(
+    backend: &Backend,
+    origin_address: Option<&str>,
+) -> Result<Option<GeocodedPoint>> {
+    let Some(addr) = origin_address else {
+        return Ok(None);
+    };
+    backend
+        .geocode_origin(addr)
+        .map_err(|e| SearchError::Upstream(format!("기준 주소 조회 실패: {e}")))?
+        .map(Some)
+        .ok_or_else(|| {
+            SearchError::BadRequest(
+                "기준 주소를 찾을 수 없습니다. 도로명 또는 지번 주소를 확인해 주세요.".into(),
+            )
+        })
+}
+
+fn geocode_addresses<'a>(
+    backend: &Backend,
+    addresses: impl Iterator<Item = &'a str>,
+) -> HashMap<String, GeocodedPoint> {
+    let unique: BTreeSet<_> = addresses
+        .map(clean_geocode_address)
+        .filter(|s| !s.is_empty())
+        .collect();
+    parallel_map(unique.into_iter().collect(), |address| {
+        backend
+            .geocode(address)
+            .ok()
+            .flatten()
+            .map(|pt| (address.to_owned(), pt))
+    })
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
+fn routes_for_coords(
+    backend: &Backend,
+    origin: &GeocodedPoint,
+    coords: &HashMap<String, GeocodedPoint>,
+    addresses: &[String],
+) -> HashMap<String, Commute> {
+    let dests: Vec<[f64; 2]> = addresses
+        .iter()
+        .filter_map(|addr| coords.get(addr).map(|d| [d.x, d.y]))
+        .collect();
+    if dests.is_empty() {
+        return HashMap::new();
+    }
+    let o = [origin.x, origin.y];
+    let car_map = backend.warm_car_routes(o, &dests);
+    let transit_map = backend.warm_transit_routes(o, &dests);
+    addresses
+        .iter()
+        .filter_map(|addr| {
+            let d = coords.get(addr)?;
+            let car_key = crate::service::QuantizedRouteKey::new([o[0], o[1], d.x, d.y], false);
+            let transit_key = crate::service::QuantizedRouteKey::new([o[0], o[1], d.x, d.y], true);
+            let (car, car_reason) = crate::service::route_result(
+                car_map
+                    .get(&car_key)
+                    .cloned()
+                    .unwrap_or(Err(crate::service::TRANSIT_REASON_UPSTREAM_ERROR)),
+            );
+            let (transit, transit_reason) = transit_map
+                .get(&transit_key)
+                .cloned()
+                .unwrap_or((None, None));
+            Some((
+                addr.clone(),
+                Commute {
+                    distance_m: Some(haversine_m(o[1], o[0], d.y, d.x).round() as i64),
+                    car,
+                    car_reason,
+                    transit,
+                    transit_reason,
+                },
+            ))
+        })
+        .collect()
 }
 
 fn commutes<'a>(
@@ -220,33 +288,12 @@ fn commutes<'a>(
     let Some(o) = origin else {
         return HashMap::new();
     };
-    let addresses: BTreeSet<_> = addresses
-        .map(clean_geocode_address)
-        .filter(|s| !s.is_empty())
-        .collect();
-    parallel_map(addresses.into_iter().collect(), |address| {
-        let value = backend
-            .geocode(address)
-            .ok()
-            .flatten()
-            .map(|d| {
-                let car = backend.fetch_car_cached(o.x, o.y, d.x, d.y).ok().flatten();
-                let (transit, transit_reason) = backend.fetch_transit_cached(o.x, o.y, d.x, d.y);
-                Commute {
-                    distance_m: Some(haversine_m(o.y, o.x, d.y, d.x).round() as i64),
-                    car,
-                    transit,
-                    transit_reason,
-                }
-            })
-            .unwrap_or_default();
-        (address.to_owned(), value)
-    })
-    .into_iter()
-    .collect()
+    let coords = geocode_addresses(backend, addresses);
+    let keys: Vec<String> = coords.keys().cloned().collect();
+    routes_for_coords(backend, o, &coords, &keys)
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 struct Record {
     institution_code: u64,
@@ -260,7 +307,12 @@ struct Record {
     first1: u32,
     first2: u32,
     first3: u32,
+    #[serde(default)]
     jeon_gong_applicants: u32,
+    #[serde(default)]
+    budae: String,
+    #[serde(default)]
+    seon_bok_mu_yn: String,
 }
 
 impl Record {
@@ -412,7 +464,7 @@ impl PortfolioCandidate {
             observed_years: years.iter().map(|e| e.year).collect(),
             observed_round: q.round,
             total_unfilled_history_slots: years.iter().map(|e| e.unfilled_slots).sum(),
-            warnings: if unfilled_years.is_empty() {
+            warnings: if !years.is_empty() && seats > 0 && unfilled_years.is_empty() {
                 vec![CLOSED]
             } else {
                 Vec::new()
@@ -446,13 +498,17 @@ fn first_order(a: &PortfolioCandidate, b: &PortfolioCandidate) -> Ordering {
             c.within_commute_limit == Some(false),
         )
     };
+    let effective_same = |c: &PortfolioCandidate| {
+        if c.historical_first_choice_rate.is_some() {
+            c.same_stack_contest_ratio
+        } else {
+            f64::INFINITY
+        }
+    };
     pref(a)
         .cmp(&pref(b))
         .then_with(|| b.cleared_ratio.total_cmp(&a.cleared_ratio))
-        .then_with(|| {
-            a.same_stack_contest_ratio
-                .total_cmp(&b.same_stack_contest_ratio)
-        })
+        .then_with(|| effective_same(a).total_cmp(&effective_same(b)))
         .then_with(|| {
             a.inst
                 .commute
@@ -494,9 +550,10 @@ fn pairs(first: &[&PortfolioCandidate], second: &[&PortfolioCandidate]) -> Vec<P
             .map(|s| &s.start_date)
             .collect();
         let complementary = |b: &PortfolioCandidate| {
-            b.matching_slots_2027
-                .iter()
-                .any(|s| !dates.contains(&s.start_date))
+            !dates.is_empty()
+                && b.matching_slots_2027
+                    .iter()
+                    .any(|s| !dates.contains(&s.start_date))
         };
         let best = second
             .iter()
@@ -564,9 +621,136 @@ pub(crate) struct Portfolio {
     recommended_pairs: Vec<Pair>,
 }
 
+struct MergedInstitution {
+    inst: RawInstitution,
+    primary_district: u32,
+    district_names: Vec<String>,
+    districts: Vec<u32>,
+    slots: Vec<MobSlot2027>,
+    slot_max_counts: HashMap<MobSlot2027, usize>,
+}
+
+fn merge_multiset<T: Clone + Eq + std::hash::Hash>(
+    target: &mut Vec<T>,
+    max_counts: &mut HashMap<T, usize>,
+    incoming: Vec<T>,
+) {
+    let mut local_counts: HashMap<T, usize> = HashMap::new();
+    for item in incoming {
+        let occ = local_counts.entry(item.clone()).or_insert(0);
+        *occ += 1;
+        if *occ > max_counts.get(&item).copied().unwrap_or(0) {
+            target.push(item);
+        }
+    }
+    for (item, occ) in local_counts {
+        let best = max_counts.entry(item).or_insert(0);
+        *best = (*best).max(occ);
+    }
+}
+
+fn build_candidates(
+    districts: &[u32],
+    regions: Vec<Openings>,
+    records: &mut HashMap<Target, Vec<Record>>,
+    failed: &[(u32, u32)],
+    q: &Query,
+) -> Vec<PortfolioCandidate> {
+    let mut merged: HashMap<u64, MergedInstitution> = HashMap::new();
+    let mut order = Vec::new();
+    for (&district, area) in districts.iter().zip(regions) {
+        for (inst, _quota, slots) in area.institutions {
+            let code = inst.institution_code;
+            if code == 0 || q.filters.iter().any(|&f| is_restricted_by(&inst, f)) {
+                continue;
+            }
+            if let Some(entry) = merged.get_mut(&code) {
+                if !entry.districts.contains(&district) {
+                    entry.districts.push(district);
+                }
+                if !entry.district_names.contains(&area.district_name) {
+                    entry.district_names.push(area.district_name.clone());
+                }
+                merge_multiset(&mut entry.slots, &mut entry.slot_max_counts, slots);
+            } else {
+                order.push(code);
+                let mut merged_slots = Vec::new();
+                let mut slot_max_counts = HashMap::new();
+                merge_multiset(&mut merged_slots, &mut slot_max_counts, slots);
+                merged.insert(
+                    code,
+                    MergedInstitution {
+                        inst,
+                        primary_district: district,
+                        district_names: vec![area.district_name.clone()],
+                        districts: vec![district],
+                        slots: merged_slots,
+                        slot_max_counts,
+                    },
+                );
+            }
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(order.len());
+    for code in order {
+        let mut entry = merged.remove(&code).expect("ordered merged institution");
+        entry.slots.sort_by(|a, b| a.start_date.cmp(&b.start_date));
+        let quota = entry
+            .slots
+            .iter()
+            .map(|s| s.vacancy)
+            .fold(0, u32::saturating_add);
+        let mut history = Vec::new();
+        if entry.districts.len() == 1 {
+            if let Some(list) = records.remove(&(entry.districts[0], code)) {
+                history = list;
+            }
+        } else {
+            let mut max_counts: HashMap<Record, usize> = HashMap::new();
+            for &d in &entry.districts {
+                if let Some(list) = records.remove(&(d, code)) {
+                    merge_multiset(&mut history, &mut max_counts, list);
+                }
+            }
+        }
+        let info = Institution::new(
+            entry.inst,
+            entry.primary_district,
+            &entry.district_names.join(", "),
+            entry.slots,
+        );
+        let mut candidate = PortfolioCandidate::new(info, quota, &history, q);
+        if failed.iter().any(|&(d, _)| entry.districts.contains(&d)) {
+            candidate
+                .insufficient_evidence_reasons
+                .push("일부 연도 모집 이력 조회 실패");
+        }
+        candidates.push(candidate);
+    }
+    candidates
+}
+
+fn apply_commute_routes(
+    candidates: &mut [PortfolioCandidate],
+    resolved: &HashMap<String, Commute>,
+    max_minutes: Option<u32>,
+) {
+    for c in candidates {
+        let clean = clean_geocode_address(&c.inst.address);
+        if let Some(route) = resolved.get(clean) {
+            c.inst.commute = route.clone();
+            c.within_commute_limit = max_minutes
+                .zip(c.inst.commute.transit.as_ref())
+                .map(|(m, t)| t.minutes <= f64::from(m));
+        }
+    }
+}
+
 pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
     let q = Query::parse(p)?;
     let origin_address = crate::service::optional_address(p, "address")?;
+    let origin = resolve_optional_origin(backend, origin_address)?;
     let regions = parallel_map(q.districts.clone(), |d| openings(backend, d))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
@@ -596,74 +780,120 @@ pub(crate) fn portfolio(backend: &Backend, p: &Params) -> Result<Portfolio> {
     }
     if failed.len() == q.districts.len() * YEARS.len() {
         return Err(SearchError::Upstream(
-            "모든 지역·연도의 모집 이력 조회에 실패했습니다.".into(),
+            "모집 자료 조회 실패: 모든 지역·연도 실패".into(),
         ));
     }
-    let mut candidates = Vec::new();
-    let mut seen = HashSet::new();
-    for (&district, area) in q.districts.iter().zip(regions) {
-        for (inst, quota, slots) in area.institutions {
-            if inst.institution_code == 0
-                || q.filters.iter().any(|&f| is_restricted_by(&inst, f))
-                || !seen.insert(inst.institution_code)
-            {
-                continue;
-            }
-            let history = records
-                .remove(&(district, inst.institution_code))
-                .unwrap_or_default();
-            let info = Institution::new(inst, district, &area.district_name, slots);
-            let mut candidate = PortfolioCandidate::new(info, quota, &history, &q);
-            if failed.iter().any(|&(d, _)| d == district) {
-                candidate
-                    .insufficient_evidence_reasons
-                    .push("일부 연도 모집 이력 조회 실패");
-            }
-            candidates.push(candidate);
-        }
-    }
-    let origin = origin_address.and_then(|s| backend.geocode_origin(s).ok().flatten());
-    if origin_address.is_some() {
-        candidates.sort_by(|a, b| {
-            b.month_matched
-                .cmp(&a.month_matched)
-                .then_with(|| first_order(a, b))
-        });
-        let resolved = commutes(
-            backend,
-            origin.as_ref(),
-            candidates.iter().take(28).map(|c| c.inst.address.as_str()),
-        );
+    let mut candidates = build_candidates(&q.districts, regions, &mut records, &failed, &q);
+    let mut coords = HashMap::new();
+    let mut resolved = HashMap::new();
+    if let Some(ref o) = origin {
+        coords = geocode_addresses(backend, candidates.iter().map(|c| c.inst.address.as_str()));
         for c in &mut candidates {
-            if let Some(route) = resolved.get(clean_geocode_address(&c.inst.address)) {
-                c.inst.commute = route.clone();
-            }
-            c.within_commute_limit = q
-                .max_minutes
-                .zip(c.inst.commute.transit.as_ref())
-                .map(|(m, t)| t.minutes <= f64::from(m));
-            if c.inst.commute.car.is_none() || c.inst.commute.transit.is_none() {
-                c.insufficient_evidence_reasons.push("통근 경로 미확인");
+            if let Some(pt) = coords.get(clean_geocode_address(&c.inst.address)) {
+                c.inst.commute.distance_m = Some(haversine_m(o.y, o.x, pt.y, pt.x).round() as i64);
             }
         }
+        let mut first_order_idx: Vec<_> = (0..candidates.len()).collect();
+        first_order_idx.sort_by(|&a, &b| {
+            candidates[b]
+                .month_matched
+                .cmp(&candidates[a].month_matched)
+                .then_with(|| first_order(&candidates[a], &candidates[b]))
+        });
+        let mut second_order_idx: Vec<_> = (0..candidates.len()).collect();
+        second_order_idx.sort_by(|&a, &b| second_order(&candidates[a], &candidates[b]));
+        let mut initial_addrs = Vec::new();
+        let mut seen_addrs = HashSet::new();
+        let mut fi = 0;
+        let mut si = 0;
+        while initial_addrs.len() < 32
+            && (fi < first_order_idx.len() || si < second_order_idx.len())
+        {
+            for idx in [
+                first_order_idx.get(fi).copied(),
+                second_order_idx.get(si).copied(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let clean = clean_geocode_address(&candidates[idx].inst.address);
+                if !clean.is_empty()
+                    && coords.contains_key(clean)
+                    && seen_addrs.insert(clean.to_owned())
+                {
+                    initial_addrs.push(clean.to_owned());
+                    if initial_addrs.len() == 32 {
+                        break;
+                    }
+                }
+            }
+            if fi < first_order_idx.len() {
+                fi += 1;
+            }
+            if si < second_order_idx.len() {
+                si += 1;
+            }
+        }
+        resolved = routes_for_coords(backend, o, &coords, &initial_addrs);
+        apply_commute_routes(&mut candidates, &resolved, q.max_minutes);
     }
     candidates.sort_by(first_order);
-    let first: Vec<_> = (0..candidates.len().min(15)).collect();
+    let mut first: Vec<_> = (0..candidates.len().min(15)).collect();
     let mut second: Vec<_> = (0..candidates.len()).collect();
     second.sort_by(|&a, &b| second_order(&candidates[a], &candidates[b]));
     second.truncate(15);
+    if let Some(ref o) = origin {
+        let mut extra_addrs = Vec::new();
+        let mut seen_extra = HashSet::new();
+        for &idx in first.iter().chain(&second) {
+            let clean = clean_geocode_address(&candidates[idx].inst.address);
+            if !clean.is_empty()
+                && coords.contains_key(clean)
+                && !resolved.contains_key(clean)
+                && seen_extra.insert(clean.to_owned())
+            {
+                extra_addrs.push(clean.to_owned());
+            }
+        }
+        if !extra_addrs.is_empty() {
+            resolved.extend(routes_for_coords(backend, o, &coords, &extra_addrs));
+            apply_commute_routes(&mut candidates, &resolved, q.max_minutes);
+            first.sort_by(|&a, &b| first_order(&candidates[a], &candidates[b]));
+            second.sort_by(|&a, &b| second_order(&candidates[a], &candidates[b]));
+        }
+        for c in &mut candidates {
+            if c.inst.commute.car.is_none() || c.inst.commute.transit.is_none() {
+                if c.inst.commute.car.is_some()
+                    && c.inst.commute.transit_reason.as_deref()
+                        == Some(crate::service::TRANSIT_REASON_KEY_MISSING)
+                {
+                    c.insufficient_evidence_reasons
+                        .push("대중교통 키 미설정 (자동차 경로만 확인)");
+                } else {
+                    c.insufficient_evidence_reasons.push("통근 경로 미확인");
+                }
+            }
+        }
+    }
     let mut seen = HashSet::new();
-    let top = first
+    let top_indices: Vec<_> = first
         .iter()
-        .zip(&second)
-        .flat_map(|(&a, &b)| [a, b])
+        .chain(&second)
+        .copied()
         .filter(|i| seen.insert(*i))
-        .take(25)
         .collect();
-    for (i, fields) in parallel_map(top, |i| {
-        (i, fields(backend, candidates[i].inst.institution_code))
-    }) {
-        candidates[i].inst.service_fields = fields;
+    let codes: Vec<_> = top_indices
+        .iter()
+        .map(|&i| candidates[i].inst.institution_code)
+        .collect();
+    let fields_map = backend.fetch_service_fields_for_codes(&codes);
+    for i in top_indices {
+        let mut names = fields_map
+            .get(&candidates[i].inst.institution_code)
+            .cloned()
+            .unwrap_or_default();
+        names.sort();
+        candidates[i].inst.service_fields = names;
     }
     let selected = |indices: &[usize]| indices.iter().map(|&i| &candidates[i]).collect::<Vec<_>>();
     let first = selected(&first);
@@ -731,6 +961,7 @@ pub(crate) struct Comparison {
 pub(crate) fn compare(backend: &Backend, p: &Params) -> Result<Comparison> {
     let targets = targets(p)?;
     let origin_address = crate::service::optional_address(p, "address")?;
+    let origin = resolve_optional_origin(backend, origin_address)?;
     let requested: HashSet<_> = targets.iter().copied().collect();
     let districts: BTreeSet<_> = targets.iter().map(|t| t.0).collect();
     let regions = parallel_map(districts.into_iter().collect(), |d| {
@@ -789,17 +1020,20 @@ pub(crate) fn compare(backend: &Backend, p: &Params) -> Result<Comparison> {
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    let origin = origin_address.and_then(|s| backend.geocode_origin(s).ok().flatten());
     let routes = commutes(
         backend,
         origin.as_ref(),
         selected.iter().map(|i| i.address.as_str()),
     );
+    let codes: Vec<_> = selected.iter().map(|i| i.institution_code).collect();
+    let fields_map = backend.fetch_service_fields_for_codes(&codes);
     let items = parallel_map(selected, |mut inst| {
         let code = inst.institution_code;
         let mut history: Vec<Record> = rows(backend, &format!("mob/plans/{code}"))?;
         history.retain(|r| r.institution_code == code);
-        inst.service_fields = fields(backend, code);
+        let mut names = fields_map.get(&code).cloned().unwrap_or_default();
+        names.sort();
+        inst.service_fields = names;
         inst.commute = routes
             .get(clean_geocode_address(&inst.address))
             .cloned()
@@ -1032,5 +1266,234 @@ mod tests {
             .iter()
             .all(|p| p.first_choice_code != p.second_choice_code));
         assert!(pairs(&[&a], &[&a]).is_empty());
+    }
+
+    #[test]
+    fn build_candidates_merges_multi_district_institution_and_dedups_records() {
+        let q = Query::parse(&crate::parse_query("sigungus=1,2&myStack=0")).unwrap();
+        let make_inst = |code, name: &str| RawInstitution {
+            institution_code: code,
+            name: name.into(),
+            address: Some("서울 강남구 테헤란로 1".into()),
+            ..Default::default()
+        };
+        let slot1 = MobSlot2027 {
+            start_date: "2027-02-01".into(),
+            vacancy: 2,
+            budae: Some("육군훈련소".into()),
+        };
+        let slot2 = MobSlot2027 {
+            start_date: "2027-05-01".into(),
+            vacancy: 3,
+            budae: None,
+        };
+        let regions = vec![
+            Openings {
+                district_name: "강남구".into(),
+                institutions: vec![(make_inst(42, "공동기관"), 2, vec![slot1.clone()])],
+            },
+            Openings {
+                district_name: "서초구".into(),
+                institutions: vec![(make_inst(42, "공동기관"), 5, vec![slot1, slot2])],
+            },
+        ];
+        let rec = Record {
+            institution_code: 42,
+            year: 2026,
+            round: 1,
+            start_date: "2027-02-01".into(),
+            vacancy: 2,
+            first_choice_applicants: 5,
+            ..Default::default()
+        };
+        let mut records = HashMap::from([
+            ((1, 42), vec![Record { ..rec.clone() }]),
+            (
+                (2, 42),
+                vec![
+                    rec,
+                    Record {
+                        institution_code: 42,
+                        year: 2025,
+                        round: 1,
+                        start_date: "2026-02-01".into(),
+                        vacancy: 3,
+                        first_choice_applicants: 2,
+                        ..Default::default()
+                    },
+                ],
+            ),
+        ]);
+        let candidates = build_candidates(&[1, 2], regions, &mut records, &[(2, 2024)], &q);
+        assert_eq!(candidates.len(), 1);
+        let c = &candidates[0];
+        assert_eq!(c.inst.sigungu_code, 1);
+        assert_eq!(c.inst.sigungu_name, "강남구, 서초구");
+        assert_eq!(c.total_quota_2027, 5);
+        assert_eq!(c.inst.slots_2027.len(), 2);
+        assert_eq!(c.observed_years, vec![2026, 2025]);
+        assert_eq!(c.total_unfilled_history_slots, 1);
+        assert!(c
+            .insufficient_evidence_reasons
+            .contains(&"일부 연도 모집 이력 조회 실패"));
+
+        let backend = Backend::new(crate::service::KakaoKey::from_option(None));
+        assert!(resolve_optional_origin(&backend, None).unwrap().is_none());
+    }
+
+    #[test]
+    fn portfolio_handles_zero_history_zero_seat_and_single_district_multislot() {
+        let q = Query::parse(&crate::parse_query("sigungu=1&myStack=0&months=3")).unwrap();
+        // 과거 이력 0건 / 공석 0건 후보는 마감 경고를 붙이지 않으며 순위가 역전되지 않음
+        let no_history = candidate(10, &[], "서울 강남구 1");
+        assert!(no_history.warnings.is_empty());
+        let zero_seat = candidate(
+            11,
+            &[Record {
+                year: 2026,
+                round: 1,
+                vacancy: 0,
+                first_choice_applicants: 0,
+                ..Default::default()
+            }],
+            "서울 강남구 2",
+        );
+        assert!(zero_seat.warnings.is_empty());
+        let real_observed = candidate(
+            12,
+            &[Record {
+                year: 2026,
+                round: 1,
+                vacancy: 2,
+                first0: 2,
+                first_choice_applicants: 2,
+                ..Default::default()
+            }],
+            "서울 강남구 3",
+        );
+        assert_eq!(real_observed.warnings, vec![CLOSED]);
+        assert_eq!(
+            first_order(&real_observed, &zero_seat),
+            Ordering::Less,
+            "real observed candidate with same cleared_ratio should outrank 0-seat candidate"
+        );
+
+        // 1지망 희망 월 공석이 비어 있을 때 complementary 문구 미부여
+        let no_month_first = candidate(20, &[], "서울 1");
+        let slot_feb = MobSlot2027 {
+            start_date: "2027-02-01".into(),
+            vacancy: 1,
+            budae: None,
+        };
+        let q_feb = Query::parse(&crate::parse_query("sigungu=1&months=2")).unwrap();
+        let feb_second = PortfolioCandidate::new(
+            Institution::new(
+                RawInstitution {
+                    institution_code: 21,
+                    ..Default::default()
+                },
+                1,
+                "구",
+                vec![slot_feb],
+            ),
+            1,
+            &[],
+            &q_feb,
+        );
+        let p = pairs(&[&no_month_first], &[&feb_second]);
+        assert!(!p[0]
+            .rationale
+            .iter()
+            .any(|r| r.contains("다른 날짜가 있습니다")));
+
+        // 단일 지역 내 동일 날짜/공석/1지망이면서 스택이 다른 두 슬롯 보존 + Record 누락 필드 역직렬화
+        let r_json: Record = serde_json::from_str(
+            r#"{"institutionCode":42,"year":2026,"round":1,"startDate":"2026-03-01","vacancy":1,"firstChoiceApplicants":1,"secondChoiceApplicants":0,"first0":1,"first1":0,"first2":0,"first3":0}"#,
+        )
+        .unwrap();
+        assert_eq!(r_json.jeon_gong_applicants, 0);
+        let mut r2 = r_json.clone();
+        r2.first0 = 0;
+        r2.first3 = 1;
+        let single_regions = vec![Openings {
+            district_name: "강남구".into(),
+            institutions: vec![(
+                RawInstitution {
+                    institution_code: 42,
+                    name: "단일기관".into(),
+                    ..Default::default()
+                },
+                1,
+                vec![],
+            )],
+        }];
+        let mut recs = HashMap::from([((1, 42), vec![r_json, r2])]);
+        let single_out = build_candidates(&[1], single_regions, &mut recs, &[], &q);
+        assert_eq!(single_out[0].year_evidence[0].slot_count, 2);
+
+        // 다중 지역 2027 슬롯 병합 시 첫 지역의 동일 조건 복수 슬롯 보존 및 둘째 지역 중복 제거
+        let dup_slot = MobSlot2027 {
+            start_date: "2027-04-01".into(),
+            vacancy: 2,
+            budae: None,
+        };
+        let mut empty_records = HashMap::new();
+        let multi_slot_out = build_candidates(
+            &[1, 2],
+            vec![
+                Openings {
+                    district_name: "강남구".into(),
+                    institutions: vec![(
+                        RawInstitution {
+                            institution_code: 88,
+                            name: "복수슬롯기관".into(),
+                            ..Default::default()
+                        },
+                        4,
+                        vec![dup_slot.clone(), dup_slot.clone()],
+                    )],
+                },
+                Openings {
+                    district_name: "서초구".into(),
+                    institutions: vec![(
+                        RawInstitution {
+                            institution_code: 88,
+                            name: "복수슬롯기관".into(),
+                            ..Default::default()
+                        },
+                        2,
+                        vec![dup_slot],
+                    )],
+                },
+            ],
+            &mut empty_records,
+            &[],
+            &q,
+        );
+        assert_eq!(multi_slot_out[0].total_quota_2027, 4);
+        assert_eq!(multi_slot_out[0].inst.slots_2027.len(), 2);
+    }
+
+    #[test]
+    fn portfolio_query_treats_blank_optional_fields_as_absent_and_keeps_sigungu_strict() {
+        let blank_opts = Params::from([
+            ("sigungu".to_string(), "11680".to_string()),
+            ("round".to_string(), "".to_string()),
+            ("myStack".to_string(), "  ".to_string()),
+            ("months".to_string(), "".to_string()),
+            ("maxTransitMin".to_string(), "".to_string()),
+        ]);
+        let q = Query::parse(&blank_opts).expect("blank optional scalars use defaults");
+        assert_eq!(q.districts, vec![11680]);
+        assert_eq!(q.round, 1);
+        assert_eq!(q.stack, 0);
+        assert!(q.months.is_empty());
+        assert_eq!(q.max_minutes, None);
+
+        let blank_sigungus = Params::from([("sigungus".to_string(), "".to_string())]);
+        assert!(matches!(
+            Query::parse(&blank_sigungus),
+            Err(SearchError::BadRequest(_))
+        ));
     }
 }

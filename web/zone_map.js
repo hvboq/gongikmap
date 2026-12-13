@@ -20,13 +20,8 @@
   }
   const distance = (m) => m == null ? "미확인" : m < 1000 ? m + " m" : (m / 1000).toFixed(1) + " km";
   const modeText = { WALKING: "도보", SUBWAY: "지하철", BUS: "버스", BUS_AND_SUBWAY: "버스·지하철", CAR: "자동차" };
-  const reasons = { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
-  async function post(path, params, signal) {
-    const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(params), cache: "no-store", signal });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.error || "조회에 실패했습니다.");
-    return data;
-  }
+  const reasons = { auth_error: "경로 제공처 인증 오류", rate_limited: "경로 호출 한도 도달", no_route: "경로 없음", upstream_error: "경로 제공처 응답 오류", transit_key_missing: "대중교통 키 미설정", key_missing: "카카오 키 미설정", budget_skipped: "예산 초과로 경로 미조회", beyond_reach: "최대 탐색 거리 밖" };
+  const {requestJson} = window.gongikApi;
 
   function makeMap(host, pins, legs = [], highlight = () => {}) {
     const width = 720, height = 320;
@@ -51,7 +46,7 @@
     });
     map.addEventListener("pointermove", (e) => {
       if (!drag) return;
-      const units = map.getScreenCTM().a;
+      const units = map.getScreenCTM()?.a || 1;
       cx -= (e.clientX - drag[0]) / units;
       cy -= (e.clientY - drag[1]) / units;
       drag = [e.clientX, e.clientY];
@@ -95,6 +90,7 @@
       const title = svg("title");
       title.textContent = pin.label;
       g.append(title);
+      if (pin.open) g.append(svg("circle", { r: 14, fill: "transparent", stroke: "none" }));
       if (pin.kind === "hq") {
         g.append(svg("circle", { r: 12, class: "hq-halo" }), svg("path", { d: "M0 -8L8 0L0 8L-8 0Z" }));
       } else {
@@ -116,6 +112,11 @@
   const dialog = id("route-detail-dialog");
   let detailRequest;
   dialog.addEventListener("close", () => detailRequest?.abort());
+  dialog.addEventListener("click", (event) => {
+    if (event.target !== dialog || (event.clientX === 0 && event.clientY === 0)) return;
+    const box = dialog.getBoundingClientRect();
+    if (event.clientX < box.left || event.clientX > box.right || event.clientY < box.top || event.clientY > box.bottom) dialog.close();
+  });
   function detailView(data, host) {
     const dest = data.destination;
     const heading = el("p", data.origin.label + " → " + (dest.name || dest.address));
@@ -215,37 +216,111 @@
       if (fields.code && fields.sigungu && new TextEncoder().encode(fields.instAddress || "").length > 256) {
         delete fields.instAddress;
       }
-      const data = await post("/api/route-detail", fields, req.signal);
+      const data = await requestJson("/api/route-detail", {signal: req.signal, body: fields});
       if (!req.signal.aborted) detailView(data, host);
-    } catch (err) { if (!req.signal.aborted) host.textContent = err.message; }
+    } catch (err) {
+      if (!req.signal.aborted) host.replaceChildren(el("p", err.message, "banner banner-error"), button("다시 시도", () => openRouteDetail(params)));
+    }
   }
 
-  // Use the existing region picker so its option list and user selection stay in sync.
+  // Use the existing region picker and national directory so cross-province neighbors can be added safely.
   const districts = new Map();
   const district = id("sigungu-select"), region = id("region-select");
   const neighbors = {
-    11680: [11650,11710,11200,11590], 11650: [11680,11590,11620,11170], 11710: [11680,11740,11215], 11200: [11680,11215,11230,11140],
-    11590: [11650,11620,11560,11170], 11170: [11140,11440,11590,11650], 11440: [11410,11170,11560], 11215: [11200,11710,11260],
-    26350: [26500,26260,26710], 26500: [26350,26290,26470], 27260: [27140,27200,27110], 28237: [28245,28200,28260],
+    11680: [11650,11710,11200,11590,"경기도 성남시 분당구","경기도 성남시 수정구"],
+    11650: [11680,11590,11620,11170,"경기도 과천시","경기도 성남시 수정구","경기도 안양시 동안구"],
+    11710: [11680,11740,11215,"경기도 성남시 수정구","경기도 하남시","경기도 성남시 분당구"],
+    11740: [11710,11215,"경기도 하남시","경기도 구리시","경기도 남양주시"],
+    11200: [11680,11215,11230,11140],
+    11590: [11650,11620,11560,11170],
+    11170: [11140,11440,11590,11650],
+    11440: [11410,11170,11560,11380,"경기도 고양시 덕양구"],
+    11380: [11410,11440,11110,"경기도 고양시 덕양구"],
+    11215: [11200,11710,11260,11740,"경기도 구리시"],
+    11260: [11230,11215,11350,"경기도 구리시","경기도 남양주시"],
+    11350: [11320,11290,11260,"경기도 의정부시","경기도 구리시","경기도 남양주시"],
+    11500: [11470,11440,11560,"경기도 김포시","경기도 부천시","인천광역시 계양구"],
+    11470: [11500,11530,11560,"경기도 부천시","경기도 광명시"],
+    11530: [11470,11560,11545,"경기도 광명시","경기도 부천시"],
+    11545: [11530,11620,11560,"경기도 광명시","경기도 안양시 만안구"],
+    11620: [11650,11590,11545,"경기도 과천시","경기도 안양시 동안구"],
+    41135: ["경기도 성남시 수정구","경기도 성남시 중원구","경기도 용인시 수지구",11680,11710],
+    41131: ["경기도 성남시 중원구","경기도 성남시 분당구",11710,11680,"경기도 하남시"],
+    41290: [11650,11620,"경기도 안양시 동안구","경기도 의왕시","경기도 성남시 수정구"],
+    41450: [11740,11710,"경기도 구리시","경기도 남양주시","경기도 성남시 수정구"],
+    41310: [11260,11215,11740,"경기도 남양주시","경기도 하남시"],
+    41210: [11530,11545,11470,"경기도 안양시 만안구","경기도 부천시"],
+    41570: [11500,"인천광역시 계양구","인천광역시 서구","경기도 고양시 일산동구"],
+    41281: [11380,11440,"경기도 고양시 일산동구","경기도 파주시"],
+    41150: [11350,11320,"경기도 양주시","경기도 남양주시"],
+    26350: [26500,26260,26710], 26500: [26350,26290,26470], 27260: [27140,27200,27110],
+    28237: [28245,28200,28260,"경기도 부천시"],
+    28245: [28237,28260,11500,"경기도 부천시","경기도 김포시"],
     30200: [30170,30230,30140], 29170: [29200,29155,29110], 31140: [31110,31200,31710],
   };
+  function resetZoneMeta() {
+    const monthSel = id("zone-month");
+    if (monthSel) {
+      for (const opt of monthSel.options) {
+        const m = Number(opt.value);
+        if (m >= 1 && m <= 12) opt.textContent = m + "월";
+      }
+    }
+    const fieldList = id("zone-field-list");
+    if (fieldList) fieldList.replaceChildren();
+  }
   function updateChips() {
     const root = id("zone-chips");
     root.replaceChildren();
     for (const [code, name] of districts) {
-      const b = button(name + " ×", () => { districts.delete(code); updateChips(); });
+      const b = button(name + " ×", () => { districts.delete(code); resetZoneMeta(); updateChips(); });
       b.setAttribute("aria-label", name + " 삭제");
       root.append(b);
     }
     id("zone-add").disabled = !district.value || districts.has(district.value) || districts.size >= 6;
     id("zone-neighbors").disabled = !district.value || districts.size >= 6;
   }
-  function add(code) {
-    const opt = Array.from(district.options).find((o) => o.value === String(code));
-    if (opt?.value && districts.size < 6) {
-      const name = opt.textContent.startsWith(region.value) ? opt.textContent : region.value + " " + opt.textContent;
-      districts.set(opt.value, name);
+  function resolveDistrict(target) {
+    const directory = window.gongikCommute?.getDirectory?.() || [];
+    const key = String(target ?? "").trim();
+    if (!key) return null;
+    if (/^\d+$/.test(key)) {
+      const fromDir = directory.find((d) => String(d.code) === key);
+      if (fromDir) return { code: String(fromDir.code), name: fromDir.name };
+      const opt = Array.from(district.options).find((o) => o.value === key);
+      if (opt?.value) {
+        const name = opt.textContent.startsWith(region.value) ? opt.textContent : region.value + " " + opt.textContent;
+        return { code: opt.value, name };
+      }
+      return null;
     }
+    const exact = directory.find((d) => d.name === key || d.subName === key);
+    if (exact) return { code: String(exact.code), name: exact.name };
+    const pref = directory.find((d) => d.name.startsWith(key));
+    return pref ? { code: String(pref.code), name: pref.name } : null;
+  }
+  function add(target) {
+    if (districts.size >= 6) return;
+    const entry = resolveDistrict(target);
+    if (entry && !districts.has(entry.code)) {
+      districts.set(entry.code, entry.name);
+    }
+  }
+  function recommendDistricts(seedCode, maxCount = 6) {
+    const out = [];
+    const seen = new Set();
+    const pushTarget = (target) => {
+      if (out.length >= maxCount) return;
+      const entry = resolveDistrict(target);
+      if (entry && !seen.has(entry.code)) {
+        seen.add(entry.code);
+        out.push(entry);
+      }
+    };
+    pushTarget(seedCode);
+    for (const target of neighbors[seedCode] || []) pushTarget(target);
+    for (const opt of Array.from(district.options)) pushTarget(opt.value);
+    return out;
   }
   function tabKeys(tabs) {
     tabs.addEventListener("keydown", (e) => {
@@ -277,6 +352,21 @@
   }
   function renderZone(data, address) {
     lastZone = data;
+    const monthSel = id("zone-month");
+    if (Array.isArray(data.monthSummary2027)) {
+      for (const opt of monthSel.options) {
+        const m = Number(opt.value);
+        if (m >= 1 && m <= 12) opt.textContent = m + "월 (" + (data.monthSummary2027[m - 1] || 0) + "명)";
+      }
+    }
+    const fieldList = id("zone-field-list");
+    if (fieldList) {
+      fieldList.replaceChildren(...(data.availableServiceFields || []).map((f) => {
+        const opt = document.createElement("option");
+        opt.value = f;
+        return opt;
+      }));
+    }
     const results = id("zone-results"), status = id("zone-status");
     const mode = data.mode, unknown = data.routeUnavailableItems.length + data.unlocatedItems.length;
     const summary = ["경로 확인 " + data.routeCheckedCount + "/" + data.candidateCount + "곳", data.maxMinutes + "분 이내 확정 " + data.withinCutoffItems.length + "곳", "시간 초과 " + data.overCutoffCount + "곳", "본청 기준 " + data.hqItems.length + "곳", "미확인/위치미정 " + unknown + "곳"];
@@ -300,6 +390,9 @@
         const row = el("li"), name = el("h3", item.name);
         row.tabIndex = -1;
         row.append(name, el("span", [item.sigunguName, item.type].filter(Boolean).join(" · "), "inst-meta"));
+        if (Array.isArray(item.restrictions) && item.restrictions.length > 0) {
+          row.append(el("span", "제한 · " + item.restrictions.join(", "), "inst-meta restrict-meta"));
+        }
         if (index === 1) row.append(el("strong", "본청까지 " + (mode === "transit" ? "대중교통" : "자동차") + " " + (item[mode] ? item[mode].minutes + "분" : routeText(item, mode)) + " · 실제 배치 학교/역 미정", "zone-hq-text"));
         else if (index !== 3) row.append(el("strong", routeText(item, mode)));
         if (item.point) {
@@ -315,8 +408,9 @@
         row.append(slots, itemActions(item, address));
         list.append(row);
         if (index < 2 && item.point) {
-          const kind = index === 1 ? "hq" : item[mode].minutes <= 30 ? "near" : item[mode].minutes <= 45 ? "site" : "far";
-          pins.push({ at: item.point, kind, label: item.name + (index === 1 ? " · 본청 주소 기준" : " · " + item[mode].minutes + "분"),
+          const mins = item[mode]?.minutes;
+          const kind = index === 1 ? "hq" : mins <= 30 ? "near" : mins <= 45 ? "site" : "far";
+          pins.push({ at: item.point, kind, label: item.name + (index === 1 ? " · 본청 주소 기준" : " · " + mins + "분"),
             open: () => { row.focus(); row.scrollIntoView({ block: "center" }); } });
         }
       }
@@ -328,20 +422,46 @@
   async function searchZone() {
     const input = id("address-input"), status = id("zone-status");
     zoneRequest?.abort();
-    if (!input.value.trim()) { input.focus(); status.textContent = "출발지 주소를 입력하세요."; return; }
-    if (!districts.size) { id("zone-add").focus(); status.textContent = "시·군·구를 한 곳 이상 추가하세요."; return; }
+    status.className = "status";
+    if (!input.value.trim()) {
+      lastZone = null;
+      resetZoneMeta();
+      id("zone-map").replaceChildren();
+      id("zone-results").replaceChildren();
+      input.focus();
+      status.textContent = "출발지 주소를 입력하세요.";
+      return;
+    }
+    if (!districts.size) {
+      lastZone = null;
+      resetZoneMeta();
+      id("zone-map").replaceChildren();
+      id("zone-results").replaceChildren();
+      id("zone-add").focus();
+      status.textContent = "시·군·구를 한 곳 이상 추가하세요.";
+      return;
+    }
     const params = { address: input.value.trim(), sigungus: [...districts.keys()].join(","), mode: id("zone-mode").value, maxMinutes: Number(id("zone-minutes").value), budae: id("zone-budae").value, serviceField: id("zone-field").value.trim(), filters: new FormData(id("search-form")).getAll("filter").join(",") };
     if (id("zone-month").value) params.month = Number(id("zone-month").value);
     const req = new AbortController();
     zoneRequest = req;
     lastZone = null;
+    resetZoneMeta();
     id("zone-map").replaceChildren();
     id("zone-results").replaceChildren();
     status.textContent = "선택한 지역의 2027년 소집 계획과 경로를 확인하고 있습니다…";
     try {
-      const data = await post("/api/commute-zone", params, req.signal);
-      if (!req.signal.aborted) renderZone(data, params.address);
-    } catch (err) { if (!req.signal.aborted) status.textContent = err.message; }
+      const data = await requestJson("/api/commute-zone", {signal: req.signal, body: params});
+      if (!req.signal.aborted) {
+        status.className = "status";
+        renderZone(data, params.address);
+      }
+    } catch (err) {
+      if (!req.signal.aborted) {
+        status.className = "status banner banner-error";
+        status.replaceChildren(el("span", err.message), button("다시 시도", () => searchZone()));
+      }
+    }
   }
   let seeded = false;
   function onSelect() {
@@ -356,18 +476,27 @@
       month: id("zone-month").value, budae: id("zone-budae").value, field: id("zone-field").value.trim()};
   }
   function applyPublicState(state, directory = []) {
+    const dir = directory.length ? directory : (window.gongikCommute?.getDirectory?.() || []);
     const codes = (state.sigungus || "").split(",").filter(Boolean);
-    if (codes.length && codes.length <= 6 && codes.every(v => /^\d+$/.test(v) && Number(v) > 0 && Number(v) <= 4294967295)) {
+    let zoneCapNotice = "";
+    if (codes.length && codes.every(v => /^\d+$/.test(v) && Number(v) > 0 && Number(v) <= 4294967295)) {
       seeded = true;
       districts.clear();
-      for (const code of codes) districts.set(code, directory.find(d => String(d.code) === code)?.name || [...district.options].find(o => o.value === code)?.textContent || code);
+      for (const code of codes.slice(0, 6)) districts.set(code, dir.find(d => String(d.code) === code)?.name || [...district.options].find(o => o.value === code)?.textContent || code);
+      if (codes.length > 6) {
+        zoneCapNotice = "공유 링크의 통근권 지역은 최대 6곳까지 지원되어 앞의 6곳만 반영했습니다.";
+      }
     }
     for (const [key, suffix] of [["month","month"], ["mode","mode"], ["maxMin","minutes"], ["budae","budae"]]) {
       const control = id("zone-" + suffix);
       if ([...control.options].some(o => o.value === state[key])) control.value = state[key];
     }
     id("zone-field").value = state.field || "";
+    resetZoneMeta();
     updateChips();
+    const status = id("zone-status");
+    status.className = "status";
+    if (zoneCapNotice) status.textContent = zoneCapNotice;
   }
   function exportCsvData() {
     const headers = ["구분","시·군·구","기관 코드","기관명","기관유형","2027 티오","직선거리(m)","자동차(분)","대중교통(분)"];
@@ -379,12 +508,17 @@
   }
   for (let m = 1; m <= 12; m++) id("zone-month").add(new Option(m + "월", String(m)));
   district.addEventListener("change", onSelect);
-  id("zone-add").addEventListener("click", () => { add(district.value); updateChips(); });
+  id("zone-add").addEventListener("click", () => { add(district.value); resetZoneMeta(); updateChips(); });
   id("zone-neighbors").addEventListener("click", () => {
-    add(district.value);
-    const suggestions = neighbors[district.value] || [];
-    const inRegion = Array.from(district.options).map((o) => o.value).filter((v) => !districts.has(v));
-    for (const code of [...suggestions, ...inRegion]) add(code);
+    for (const entry of recommendDistricts(district.value, 6)) {
+      if (districts.size >= 6) break;
+      if (!districts.has(entry.code)) districts.set(entry.code, entry.name);
+    }
+    for (const opt of Array.from(district.options)) {
+      if (districts.size >= 6) break;
+      add(opt.value);
+    }
+    resetZoneMeta();
     updateChips();
   });
   id("search-form").addEventListener("submit", (e) => {
@@ -394,5 +528,5 @@
     searchZone();
   }, true);
   updateChips();
-  window.gongikZoneMap = { reasons, onSelect, openRouteDetail, getState, applyPublicState, exportCsvData };
+  window.gongikZoneMap = { reasons, onSelect, openRouteDetail, recommendDistricts, getState, applyPublicState, exportCsvData };
 })();

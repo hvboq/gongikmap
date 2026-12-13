@@ -12,7 +12,7 @@
       <h1>공익맵 <span class="badge">v2</span></h1>
       <p class="subtitle">지역별 사회복무요원 복무기관의 통근 거리와 소집일별 경쟁률을 확인합니다.</p>
       <div class="header-actions">
-        <button type="button" id="compare-open" class="secondary-action" aria-haspopup="dialog">★ 관심 기관 비교함 (0)</button>
+        <button type="button" id="compare-open" class="secondary-action" aria-haspopup="dialog" aria-expanded="false">★ 관심 기관 비교함 (0)</button>
         <button type="button" id="portfolio-share" class="secondary-action">조회 조건 링크 복사</button>
         <button type="button" id="export-csv-btn" class="secondary-action">현재 탭 CSV 저장</button>
         <span id="bookmark-status" role="status"></span>
@@ -172,7 +172,7 @@
           <tbody id="results-body"></tbody>
         </table>
       </div>
-      <div id="empty-state" class="empty-state hidden">조건에 맞는 기관이 없습니다.</div>
+      <div id="empty-state" class="empty-state hidden" role="status">조건에 맞는 기관이 없습니다.</div>
     </section>
 
     <section id="unlocated-section" class="card results-card" hidden>
@@ -182,6 +182,18 @@
     </div>
 
     <section id="competition-panel" role="tabpanel" aria-labelledby="competition-tab" hidden>
+      <details id="comp-paste-box" class="card paste-card">
+        <summary>병무민원포털 실시간 접수현황 붙여넣기 (브라우저 로컬 분석 · 외부 전송 없음)</summary>
+        <p class="hint">병무민원포털 접수현황 조회 화면에서 표를 복사(Ctrl+C / Cmd+C)해 붙여넣거나 HTML 표를 넣으면 서버·외부 API 전송이나 저장 없이 즉시 경쟁률·스택·필터를 분석합니다.</p>
+        <label for="comp-paste-input" class="paste-label">접수현황 표 (TSV / CSV / HTML 테이블)</label>
+        <textarea id="comp-paste-input" rows="4" placeholder="예: 복무기관명[TAB]소집일자[TAB]공석[TAB]1지망[TAB]2지망[TAB]원천분류3[TAB]2스택[TAB]1스택[TAB]0스택"></textarea>
+        <div class="paste-actions">
+          <button type="button" id="comp-paste-apply" class="primary-action">붙여넣기 표 분석</button>
+          <button type="button" id="comp-paste-sample" class="secondary-action">예시 채우기</button>
+          <button type="button" id="comp-paste-clear" class="secondary-action" hidden>API 조회로 복귀</button>
+        </div>
+        <div id="comp-paste-error" class="banner banner-error hidden" role="alert"></div>
+      </details>
       <div id="comp-status" role="status" aria-live="polite"></div>
       <dl class="competition-summary card" id="comp-summary" hidden></dl>
       <section class="card results-card" id="comp-results" aria-label="소집일별 경쟁률" hidden>
@@ -219,14 +231,15 @@
           <label class="field">최대 소요시간<select id="zone-minutes"><option value="30">30분</option><option value="45" selected>45분</option><option value="60">60분</option><option value="90">90분</option></select></label>
           <label class="field">희망 월<select id="zone-month"><option value="">전체</option></select></label>
           <label class="field">부대 구분<select id="zone-budae"><option value="all">전체</option><option value="nonsan">육군훈련소</option><option value="other">기타</option><option value="none">미기재</option></select></label>
-          <label class="field">복무분야<input id="zone-field" placeholder="예: 일반행정" form="search-form" /></label>
+          <label class="field">복무분야<input id="zone-field" list="zone-field-list" placeholder="예: 일반행정" form="search-form" /></label>
+          <datalist id="zone-field-list"></datalist>
           <button class="primary-action" id="zone-submit" form="search-form" type="submit">통근권 조회</button>
         </div>
       </div>
       <p id="zone-status" role="status" aria-live="polite"></p>
       <section class="card zone-card" aria-labelledby="zone-map-title">
         <h2 id="zone-map-title">통근권 지도</h2>
-        <ul class="zone-legend" aria-label="지도 범례"><li><i class="legend-origin" aria-hidden="true"></i>출발지</li><li><i class="legend-site" aria-hidden="true"></i>확정 근무지</li><li><i class="legend-hq" aria-hidden="true"></i>본청 주소 기준 · 실배치지 미정</li></ul>
+        <ul class="zone-legend" aria-label="지도 범례"><li><i class="legend-origin" aria-hidden="true"></i>출발지</li><li><i class="legend-near" aria-hidden="true"></i>30분 이내</li><li><i class="legend-site" aria-hidden="true"></i>확정 근무지 (45분 이내)</li><li><i class="legend-far" aria-hidden="true"></i>45분 초과</li><li><i class="legend-hq" aria-hidden="true"></i>본청 주소 기준 · 실배치지 미정</li></ul>
         <div id="zone-map"></div>
       </section>
       <div id="zone-results"></div>
@@ -240,7 +253,10 @@
       <p class="banner banner-info"><strong>병무청 선발 기준</strong> · 1지망 미달 시에만 2지망이 선발됩니다. 기관별 전공·선호도 등 우선순위가 달라 개인 합격 확률은 추정하지 않으며, 과거 실적 근거만 비교합니다.</p>
       <form id="portfolio-form" class="card portfolio-form">
         <fieldset><legend>분석 지역 (최대 5곳)</legend><div id="portfolio-districts" class="filter-chips"></div>
-          <button type="button" id="portfolio-add" class="secondary-action">위에서 선택한 시·군·구 추가</button></fieldset>
+          <div class="zone-actions">
+            <button type="button" id="portfolio-add" class="secondary-action">위에서 선택한 시·군·구 추가</button>
+            <button type="button" id="portfolio-neighbors" class="secondary-action">인접·같은 권역 추천</button>
+          </div></fieldset>
         <div class="portfolio-controls">
           <label>회차<select id="portfolio-round"><option value="1">1차 재학생입영원</option><option value="2">2차 본인선택</option></select></label>
           <label>내 보유 스택<select id="portfolio-stack"><option value="0">0스택</option><option value="1">1스택</option><option value="2">2스택</option><option value="3">원천 분류 3</option></select></label>

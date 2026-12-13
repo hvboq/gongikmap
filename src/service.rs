@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -30,8 +31,12 @@ pub(crate) const MAX_ADDRESS_BYTES: usize = 256;
 const MAX_GEOCODE_CACHE_ENTRIES: usize = 4_096;
 
 pub const TRANSIT_REASON_KEY_MISSING: &str = "transit_key_missing";
+pub const ROUTE_REASON_KEY_MISSING: &str = "key_missing";
 pub const TRANSIT_REASON_NO_ROUTE: &str = "no_route";
 pub const TRANSIT_REASON_UPSTREAM_ERROR: &str = "upstream_error";
+pub(crate) const FALLBACK_PROXY_DISABLED_ERR: &str = "fallback_proxy_disabled";
+const MAX_KAKAO_KEY_BYTES: usize = 256;
+const MAX_SECRETS_FILE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Default)]
 pub struct KakaoKey(Option<String>);
@@ -44,45 +49,102 @@ impl fmt::Debug for KakaoKey {
     }
 }
 
+fn sanitize_kakao_key(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > MAX_KAKAO_KEY_BYTES || trimmed.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(
+            "warning: ignoring invalid KAKAO_REST_KEY (expected 1..=256 printable ASCII characters without spaces)",
+        );
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn default_secret_paths() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        paths.push(PathBuf::from(home).join(".config/gongikmap/secrets.env"));
+    }
+    paths
+}
+
 impl KakaoKey {
-    pub fn load() -> Self {
-        let mut paths = Vec::new();
-        if let Ok(home) = std::env::var("HOME") {
-            paths.push(PathBuf::from(home).join(".config/gongikmap/secrets.env"));
-        }
-        Self::load_from(|k| std::env::var(k).ok(), &paths)
+    pub fn load_with_warnings() -> (Self, Vec<&'static str>) {
+        let paths = default_secret_paths();
+        Self::load_from_checked(|k| std::env::var(k).ok(), &paths)
     }
 
+    #[cfg(test)]
     pub fn load_from<F>(env_get: F, secret_paths: &[PathBuf]) -> Self
     where
         F: Fn(&str) -> Option<String>,
     {
+        Self::load_from_checked(env_get, secret_paths).0
+    }
+
+    pub fn load_from_checked<F>(env_get: F, secret_paths: &[PathBuf]) -> (Self, Vec<&'static str>)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut warnings = Vec::new();
         if let Some(val) = env_get("KAKAO_REST_KEY") {
-            let trimmed = val.trim();
-            if !trimmed.is_empty() {
-                return Self(Some(trimmed.to_string()));
+            match sanitize_kakao_key(&val) {
+                Ok(Some(valid)) => return (Self(Some(valid)), warnings),
+                Ok(None) => {}
+                Err(w) => warnings.push(w),
             }
         }
         for path in secret_paths {
-            if let Ok(contents) = fs::read_to_string(path) {
-                if let Some(val) = parse_secrets_env(&contents).remove("KAKAO_REST_KEY") {
-                    return Self(Some(val));
+            let Ok(meta) = fs::metadata(path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                warnings.push("warning: ignoring non-regular secrets.env path");
+                continue;
+            }
+            if meta.len() > MAX_SECRETS_FILE_BYTES {
+                warnings.push("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.mode() & 0o077 != 0 {
+                    warnings.push(
+                        "warning: secrets.env permissions allow group/other access; run chmod 600 ~/.config/gongikmap/secrets.env",
+                    );
+                }
+            }
+            let Ok(file) = fs::File::open(path) else {
+                continue;
+            };
+            let mut contents = String::new();
+            let Ok(bytes_read) = file
+                .take(MAX_SECRETS_FILE_BYTES + 1)
+                .read_to_string(&mut contents)
+            else {
+                continue;
+            };
+            if bytes_read as u64 > MAX_SECRETS_FILE_BYTES {
+                warnings.push("warning: ignoring oversized secrets.env (exceeds 64 KiB)");
+                continue;
+            }
+            if let Some(raw_val) = parse_secrets_env(&contents).remove("KAKAO_REST_KEY") {
+                match sanitize_kakao_key(&raw_val) {
+                    Ok(Some(valid)) => return (Self(Some(valid)), warnings),
+                    Ok(None) => {}
+                    Err(w) => warnings.push(w),
                 }
             }
         }
-        Self(None)
+        (Self(None), warnings)
     }
 
     #[cfg(test)]
     pub fn from_option(key: Option<String>) -> Self {
-        Self(key.and_then(|k| {
-            let trimmed = k.trim().to_string();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(trimmed)
-            }
-        }))
+        Self(key.and_then(|k| sanitize_kakao_key(&k).ok().flatten()))
     }
 
     pub fn as_str(&self) -> Option<&str> {
@@ -209,7 +271,7 @@ impl ProfileFilter {
     }
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "camelCase")]
 pub struct MobSlot2027 {
     pub start_date: String,
@@ -229,11 +291,12 @@ pub enum BudaeFilter {
 
 impl BudaeFilter {
     pub(crate) fn matches(&self, value: Option<&str>) -> bool {
+        let norm = value.map(str::trim).filter(|s| !s.is_empty());
         match self {
             Self::All => true,
-            Self::Nonsan => value == Some("육군훈련소"),
-            Self::Other => value.is_some_and(|b| b != "육군훈련소"),
-            Self::Unspecified => value.is_none(),
+            Self::Nonsan => norm.is_some_and(|b| b.contains("육군훈련소") || b.contains("논산")),
+            Self::Other => norm.is_some_and(|b| !b.contains("육군훈련소") && !b.contains("논산")),
+            Self::Unspecified => norm.is_none(),
         }
     }
 }
@@ -275,17 +338,15 @@ impl SearchOpts {
                 .map(str::to_owned)
         };
         Ok(Self {
-            month: params
-                .get("month")
+            month: string("month")
                 .map(|s| {
-                    s.trim()
-                        .parse::<u32>()
+                    s.parse::<u32>()
                         .ok()
                         .filter(|v| (1..=12).contains(v))
                         .ok_or_else(|| SearchError::BadRequest("month는 1~12여야 합니다.".into()))
                 })
                 .transpose()?,
-            budae: match params.get("budae").map(String::as_str).unwrap_or("all") {
+            budae: match string("budae").as_deref().unwrap_or("all") {
                 "all" => BudaeFilter::All,
                 "nonsan" => BudaeFilter::Nonsan,
                 "other" => BudaeFilter::Other,
@@ -364,6 +425,30 @@ pub struct SearchResponse {
     pub total: usize,
     pub only_2027: bool,
     pub quota_2027_known: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstitutionCatalogItem {
+    pub institution_code: u64,
+    pub name: String,
+    pub r#type: String,
+    pub address: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workplace_note: Option<String>,
+    pub is_hq_address: bool,
+    pub restrictions: Vec<String>,
+    #[serde(default)]
+    pub service_fields: Vec<String>,
+    pub distance_m: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstitutionCatalogResponse {
+    pub sigungu_code: u32,
+    pub total: usize,
+    pub items: Vec<InstitutionCatalogItem>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -462,7 +547,7 @@ struct CarDirectionsResponse {
 #[derive(Debug, Deserialize)]
 struct CarDirectionsRoute {
     #[serde(default)]
-    result_code: Option<i64>,
+    result_code: Option<serde_json::Value>,
     summary: Option<CarDirectionsSummary>,
 }
 
@@ -511,13 +596,13 @@ pub struct YearPlanEntry {
 }
 
 #[derive(Hash, Eq, PartialEq, Clone, Copy)]
-struct QuantizedRouteKey {
+pub(crate) struct QuantizedRouteKey {
     coords: [i32; 4],
     transit: bool,
 }
 
 impl QuantizedRouteKey {
-    fn new(coords: [f64; 4], transit: bool) -> Self {
+    pub(crate) fn new(coords: [f64; 4], transit: bool) -> Self {
         Self {
             coords: coords.map(|v| (v * 10000.).round() as i32),
             transit,
@@ -527,7 +612,7 @@ impl QuantizedRouteKey {
 
 #[derive(Clone)]
 enum CachedRouteEntry {
-    Car(CarRoute),
+    Car(Option<CarRoute>),
     Transit(Option<TransitRoute>),
 }
 
@@ -550,6 +635,7 @@ pub struct Backend {
     route_memo: Mutex<HashMap<QuantizedRouteKey, (Instant, CachedRouteEntry)>>,
     agent: ureq::Agent,
     kakao_key: KakaoKey,
+    allow_fallback_proxy: bool,
     geocode_memo: Mutex<HashMap<String, (Instant, Option<GeocodedPoint>)>>,
     sigungus_memo: Mutex<Option<SigungusResponse>>,
 }
@@ -656,9 +742,11 @@ fn cache_geocode(
     key: String,
     value: Option<GeocodedPoint>,
 ) {
-    // shortcut: fixed-size cache stops new entries when full, use an LRU if cache churn matters.
     if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES && !memo.contains_key(&key) {
-        return;
+        memo.retain(|_, (at, pt)| pt.is_some() || at.elapsed() < Duration::from_secs(300));
+        if memo.len() >= MAX_GEOCODE_CACHE_ENTRIES {
+            return;
+        }
     }
     memo.insert(key, (Instant::now(), value));
 }
@@ -798,7 +886,12 @@ pub(crate) fn parallel_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R +
 }
 
 impl Backend {
+    #[cfg(test)]
     pub fn new(kakao_key: KakaoKey) -> Self {
+        Self::with_options(kakao_key, true)
+    }
+
+    pub fn with_options(kakao_key: KakaoKey, allow_fallback_proxy: bool) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(UPSTREAM_TIMEOUT))
             .https_only(true)
@@ -810,6 +903,7 @@ impl Backend {
             route_memo: Mutex::default(),
             agent: config.into(),
             kakao_key,
+            allow_fallback_proxy,
             geocode_memo: Mutex::default(),
             sigungus_memo: Mutex::default(),
         }
@@ -946,7 +1040,12 @@ impl Backend {
         Ok(point)
     }
 
-    fn cached_geocode(&self, address: &str) -> Option<Option<GeocodedPoint>> {
+    #[cfg(test)]
+    pub(crate) fn insert_geocode_memo(&self, key: &str, point: Option<GeocodedPoint>) {
+        lock(&self.geocode_memo).insert(key.to_owned(), (Instant::now(), point));
+    }
+
+    pub(crate) fn cached_geocode(&self, address: &str) -> Option<Option<GeocodedPoint>> {
         lock(&self.geocode_memo)
             .get(address)
             .filter(|(at, point)| point.is_some() || at.elapsed() < Duration::from_secs(300))
@@ -980,7 +1079,11 @@ impl Backend {
     }
 
     pub(crate) fn geocode_origin(&self, trimmed: &str) -> Result<Option<GeocodedPoint>, String> {
-        let encoded = percent_encode(validate_address(trimmed)?);
+        let validated = validate_address(trimmed)?;
+        if !self.has_kakao_key() && !self.allow_fallback_proxy {
+            return Err(FALLBACK_PROXY_DISABLED_ERR.to_string());
+        }
+        let encoded = percent_encode(validated);
         let (url, use_auth) = if self.has_kakao_key() {
             (format!("{KAKAO_ADDRESS_URL}?query={encoded}"), true)
         } else {
@@ -1065,6 +1168,9 @@ impl Backend {
         dx: f64,
         dy: f64,
     ) -> Result<String, &'static str> {
+        if !self.has_kakao_key() && !self.allow_fallback_proxy {
+            return Err(ROUTE_REASON_KEY_MISSING);
+        }
         let (endpoint, use_auth) = car_directions_target(self.has_kakao_key());
         self.get_route_text(
             &format!("{endpoint}?origin={ox},{oy}&destination={dx},{dy}"),
@@ -1081,20 +1187,90 @@ impl Backend {
     ) -> Result<Option<CarRoute>, &'static str> {
         let key = QuantizedRouteKey::new([ox, oy, dx, dy], false);
         if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
-            return Ok(Some(route));
+            return Ok(route);
         }
         let body = self.fetch_car(ox, oy, dx, dy)?;
-        let Some(route) = parse_car_response(&body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?
-        else {
-            return Ok(None);
-        };
+        let route = parse_car_response(&body).map_err(|_| TRANSIT_REASON_UPSTREAM_ERROR)?;
         insert_timed(
             &mut lock(&self.route_memo),
             key,
             CachedRouteEntry::Car(route.clone()),
             1024,
         );
-        Ok(Some(route))
+        Ok(route)
+    }
+
+    pub(crate) fn warm_car_routes(
+        &self,
+        origin: [f64; 2],
+        dests: &[[f64; 2]],
+    ) -> HashMap<QuantizedRouteKey, Result<Option<CarRoute>, &'static str>> {
+        let mut seen = HashSet::new();
+        let mut out = HashMap::new();
+        if !self.has_kakao_key() && !self.allow_fallback_proxy {
+            for &[dx, dy] in dests {
+                let key = QuantizedRouteKey::new([origin[0], origin[1], dx, dy], false);
+                if seen.insert(key) {
+                    out.insert(key, Err(ROUTE_REASON_KEY_MISSING));
+                }
+            }
+            return out;
+        }
+        let mut missing = Vec::new();
+        for &[dx, dy] in dests {
+            let key = QuantizedRouteKey::new([origin[0], origin[1], dx, dy], false);
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some(CachedRouteEntry::Car(route)) = self.cached_route(key) {
+                out.insert(key, Ok(route));
+            } else {
+                missing.push((key, [dx, dy]));
+            }
+        }
+        if !missing.is_empty() {
+            out.extend(parallel_map(missing, |(key, [dx, dy])| {
+                (key, self.fetch_car_cached(origin[0], origin[1], dx, dy))
+            }));
+        }
+        out
+    }
+
+    pub(crate) fn warm_transit_routes(
+        &self,
+        origin: [f64; 2],
+        dests: &[[f64; 2]],
+    ) -> HashMap<QuantizedRouteKey, (Option<TransitRoute>, Option<String>)> {
+        let mut seen = HashSet::new();
+        let mut out = HashMap::new();
+        if !self.has_kakao_key() {
+            for &[dx, dy] in dests {
+                let key = QuantizedRouteKey::new([origin[0], origin[1], dx, dy], true);
+                if seen.insert(key) {
+                    out.insert(key, (None, Some(TRANSIT_REASON_KEY_MISSING.to_string())));
+                }
+            }
+            return out;
+        }
+        let mut missing = Vec::new();
+        for &[dx, dy] in dests {
+            let key = QuantizedRouteKey::new([origin[0], origin[1], dx, dy], true);
+            if !seen.insert(key) {
+                continue;
+            }
+            if let Some(CachedRouteEntry::Transit(route)) = self.cached_route(key) {
+                let reason = route.is_none().then(|| TRANSIT_REASON_NO_ROUTE.to_owned());
+                out.insert(key, (route, reason));
+            } else {
+                missing.push((key, [dx, dy]));
+            }
+        }
+        if !missing.is_empty() {
+            out.extend(parallel_map(missing, |(key, [dx, dy])| {
+                (key, self.fetch_transit_cached(origin[0], origin[1], dx, dy))
+            }));
+        }
+        out
     }
 
     pub(crate) fn fetch_transit_cached(
@@ -1119,6 +1295,94 @@ impl Backend {
             );
         }
         result
+    }
+
+    pub fn institution_catalog(
+        &self,
+        sigungu_code: u32,
+        address: Option<&str>,
+    ) -> Result<InstitutionCatalogResponse, SearchError> {
+        let origin = match address
+            .map(validate_address)
+            .transpose()
+            .map_err(SearchError::BadRequest)?
+            .filter(|s| !s.is_empty())
+        {
+            Some(addr) => match self.geocode_origin(addr) {
+                Ok(Some(pt)) => Some(pt),
+                Ok(None) => {
+                    return Err(SearchError::BadRequest(
+                        "기준 주소를 찾을 수 없습니다. 도로명 또는 지번 주소를 확인해 주세요."
+                            .to_string(),
+                    ));
+                }
+                Err(e) => return Err(SearchError::Upstream(format!("기준 주소 조회 실패: {e}"))),
+            },
+            None => None,
+        };
+
+        let raw_institutions = self
+            .fetch_institutions(sigungu_code)
+            .map_err(|e| SearchError::Upstream(format!("기관 목록 조회 실패: {e}")))?;
+        let extra_mob = self.fetch_next_mob(sigungu_code).unwrap_or_default();
+
+        let mut merged = Vec::new();
+        let mut seen_codes = HashSet::new();
+        let mut seen_zero_names = HashSet::new();
+        let mut push_unique = |inst: RawInstitution| {
+            if inst.institution_code > 0 {
+                if seen_codes.insert(inst.institution_code) {
+                    merged.push(inst);
+                }
+            } else {
+                let norm = inst.name.trim().to_string();
+                if !norm.is_empty() && seen_zero_names.insert(norm) {
+                    merged.push(inst);
+                }
+            }
+        };
+        for inst in raw_institutions {
+            push_unique(inst);
+        }
+        for (inst, _, _) in aggregate_2027_mob(extra_mob) {
+            push_unique(inst);
+        }
+
+        let points = if origin.is_some() {
+            self.institution_points(merged.iter().filter_map(|i| i.address.as_deref()), |a| {
+                self.geocode(a).ok().flatten()
+            })
+        } else {
+            HashMap::new()
+        };
+
+        let cached_fields = {
+            let memo = lock(&self.year_plans_memo);
+            merged
+                .iter()
+                .filter(|i| i.institution_code > 0)
+                .filter_map(|i| {
+                    memo.get(&i.institution_code).map(|plans| {
+                        let mut fields = Vec::new();
+                        for plan in plans {
+                            let name = plan.service_field_name.trim();
+                            if !name.is_empty() && !fields.iter().any(|s| s == name) {
+                                fields.push(name.to_owned());
+                            }
+                        }
+                        (i.institution_code, fields)
+                    })
+                })
+                .collect::<HashMap<_, _>>()
+        };
+
+        Ok(build_institution_catalog(
+            sigungu_code,
+            origin.as_ref(),
+            merged,
+            &points,
+            &cached_fields,
+        ))
     }
 
     pub fn fetch_transit(
@@ -1237,6 +1501,9 @@ impl Backend {
             HashMap::new()
         };
         let mut month_summary_2027 = [0u32; 12];
+        let has_slot_filter =
+            opts.month.is_some() || opts.start_date.is_some() || opts.budae != BudaeFilter::All;
+        let require_2027_quota = only_2027 || has_slot_filter;
         let eligible: Vec<_> = eligible
             .into_iter()
             .filter_map(|(inst, slots, months)| {
@@ -1251,7 +1518,7 @@ impl Backend {
                     *total = total.saturating_add(count);
                 }
                 let quota = slots.iter().map(|s| s.vacancy).fold(0, u32::saturating_add);
-                (!only_2027 || quota > 0).then_some((inst, quota, slots))
+                (!require_2027_quota || quota > 0).then_some((inst, quota, slots))
             })
             .collect();
         let filtered_out = total - eligible.len();
@@ -1313,13 +1580,27 @@ impl Backend {
                 .cloned()
                 .unwrap_or_default();
         }
-        let items = parallel_map(
-            candidates,
-            |(inst, quota_2027, slots_2027, pt, distance_m)| {
-                let (car, car_reason) =
-                    route_result(self.fetch_car_cached(origin.x, origin.y, pt.x, pt.y));
-                let (transit, transit_reason) =
-                    self.fetch_transit_cached(origin.x, origin.y, pt.x, pt.y);
+        let dests: Vec<[f64; 2]> = candidates
+            .iter()
+            .map(|(_, _, _, pt, _)| [pt.x, pt.y])
+            .collect();
+        let car_routes = self.warm_car_routes([origin.x, origin.y], &dests);
+        let transit_routes = self.warm_transit_routes([origin.x, origin.y], &dests);
+        let items = candidates
+            .into_iter()
+            .map(|(inst, quota_2027, slots_2027, pt, distance_m)| {
+                let car_key = QuantizedRouteKey::new([origin.x, origin.y, pt.x, pt.y], false);
+                let transit_key = QuantizedRouteKey::new([origin.x, origin.y, pt.x, pt.y], true);
+                let (car, car_reason) = route_result(
+                    car_routes
+                        .get(&car_key)
+                        .cloned()
+                        .unwrap_or_else(|| self.fetch_car_cached(origin.x, origin.y, pt.x, pt.y)),
+                );
+                let (transit, transit_reason) = transit_routes
+                    .get(&transit_key)
+                    .cloned()
+                    .unwrap_or_else(|| self.fetch_transit_cached(origin.x, origin.y, pt.x, pt.y));
                 let restrictions = extract_restrictions(&inst);
                 let address = inst.address.unwrap_or_default();
                 SearchItem {
@@ -1345,8 +1626,8 @@ impl Backend {
                     quota_2027,
                     slots_2027,
                 }
-            },
-        );
+            })
+            .collect();
 
         Ok(SearchResponse {
             month_summary_2027,
@@ -1543,7 +1824,7 @@ fn sido_prefixes(token: &str) -> Option<&'static [&'static str]> {
         "경상북도" | "경북" => &["경북", "경상북"],
         "경상남도" | "경남" => &["경남", "경상남"],
         "제주특별자치도" | "제주도" | "제주" => &["제주"],
-        "전남광주통합특별시" | "광주광역시" | "광주시" | "전라남도" | "전남" | "광주" => {
+        "전남광주통합특별시" | "광주광역시" | "전라남도" | "전남" | "광주" => {
             &["전남", "광주", "전라남"]
         }
         _ => return None,
@@ -1553,30 +1834,56 @@ fn sido_prefixes(token: &str) -> Option<&'static [&'static str]> {
 fn early_address_tokens(query: &str) -> impl Iterator<Item = &str> {
     query
         .split_whitespace()
-        .take(3)
         .map(|t| t.trim_matches(['(', ')', ',', '.', '[', ']']))
+        .filter(|t| !t.is_empty() && *t != "대한민국")
+        .take(3)
+}
+
+fn is_gwangju_metro_alias(tokens: &[&str], idx: usize) -> bool {
+    idx == 0
+        && tokens[idx] == "광주시"
+        && tokens[1..]
+            .iter()
+            .any(|t| t.chars().count() >= 2 && t.ends_with('구'))
+}
+
+fn resolve_sido_prefixes(tokens: &[&str]) -> Option<&'static [&'static str]> {
+    tokens.iter().enumerate().find_map(|(idx, &t)| {
+        if is_gwangju_metro_alias(tokens, idx) {
+            sido_prefixes("광주광역시")
+        } else {
+            sido_prefixes(t)
+        }
+    })
+}
+
+fn address_has_token(name: &str, token: &str) -> bool {
+    name.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '[' | ']'))
+        .any(|part| !part.is_empty() && part == token)
 }
 
 pub fn extract_sigungu_token(query: &str) -> Option<String> {
-    let is_sido = |t: &str| {
+    let tokens: Vec<&str> = early_address_tokens(query).collect();
+    let is_sido = |idx: usize, t: &str| {
         t.ends_with("특별시")
             || t.ends_with("광역시")
             || t.ends_with("특별자치시")
             || t.ends_with("특별자치도")
             || t.ends_with('도')
             || sido_prefixes(t).is_some()
+            || is_gwangju_metro_alias(&tokens, idx)
     };
 
-    for t in early_address_tokens(query) {
-        if is_sido(t) {
+    for (idx, &t) in tokens.iter().enumerate() {
+        if is_sido(idx, t) {
             continue;
         }
         if t.chars().count() >= 2 && (t.ends_with('구') || t.ends_with('군')) {
             return Some(t.to_owned());
         }
     }
-    for t in early_address_tokens(query) {
-        if is_sido(t) {
+    for (idx, &t) in tokens.iter().enumerate() {
+        if is_sido(idx, t) {
             continue;
         }
         if t.chars().count() >= 2 && t.ends_with('시') {
@@ -1596,8 +1903,9 @@ pub fn parse_kakao_address_response(
         return Ok(None);
     }
 
+    let tokens: Vec<&str> = early_address_tokens(query).collect();
     let required_token = extract_sigungu_token(query);
-    let required_sido = early_address_tokens(query).find_map(sido_prefixes);
+    let required_sido = resolve_sido_prefixes(&tokens);
 
     for doc in &parsed.documents {
         let names = [
@@ -1609,7 +1917,7 @@ pub fn parse_kakao_address_response(
         ];
         let mut names = names.into_iter().flatten().filter(|name| !name.is_empty());
         if let Some(token) = &required_token {
-            if !names.clone().any(|name| name.contains(token)) {
+            if !names.clone().any(|name| address_has_token(name, token)) {
                 continue;
             }
         }
@@ -1642,16 +1950,90 @@ pub fn parse_kakao_address_response(
     Ok(None)
 }
 
+pub(crate) fn car_result_failed(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => false,
+        _ => {
+            value
+                .as_f64()
+                .or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))
+                != Some(0.0)
+        }
+    }
+}
+
+fn build_institution_catalog(
+    sigungu_code: u32,
+    origin: Option<&GeocodedPoint>,
+    raw: Vec<RawInstitution>,
+    points: &HashMap<String, Option<GeocodedPoint>>,
+    cached_fields: &HashMap<u64, Vec<String>>,
+) -> InstitutionCatalogResponse {
+    let mut items: Vec<InstitutionCatalogItem> = raw
+        .into_iter()
+        .map(|inst| {
+            let raw_addr = inst.address.as_deref().unwrap_or("").trim();
+            let geo_addr = clean_geocode_address(raw_addr);
+            let distance_m = origin.and_then(|o| {
+                points
+                    .get(geo_addr)
+                    .and_then(|p| p.as_ref())
+                    .map(|pt| haversine_m(o.y, o.x, pt.y, pt.x).round() as i64)
+            });
+            InstitutionCatalogItem {
+                restrictions: extract_restrictions(&inst),
+                workplace_note: workplace_note(raw_addr).map(str::to_owned),
+                is_hq_address: workplace_note(raw_addr).is_some(),
+                service_fields: cached_fields
+                    .get(&inst.institution_code)
+                    .cloned()
+                    .unwrap_or_default(),
+                institution_code: inst.institution_code,
+                name: inst.name,
+                r#type: inst.inst_type,
+                address: inst.address.unwrap_or_default(),
+                distance_m,
+            }
+        })
+        .collect();
+    if origin.is_some() {
+        items.sort_by(|a, b| {
+            a.distance_m
+                .is_none()
+                .cmp(&b.distance_m.is_none())
+                .then_with(|| {
+                    a.distance_m
+                        .unwrap_or(i64::MAX)
+                        .cmp(&b.distance_m.unwrap_or(i64::MAX))
+                })
+                .then((a.institution_code == 0).cmp(&(b.institution_code == 0)))
+                .then(a.institution_code.cmp(&b.institution_code))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    } else {
+        items.sort_by(|a, b| {
+            (a.institution_code == 0)
+                .cmp(&(b.institution_code == 0))
+                .then(a.institution_code.cmp(&b.institution_code))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+    }
+    let total = items.len();
+    InstitutionCatalogResponse {
+        sigungu_code,
+        total,
+        items,
+    }
+}
+
 pub fn parse_car_response(json_str: &str) -> Result<Option<CarRoute>, String> {
     let parsed: CarDirectionsResponse =
         serde_json::from_str(json_str).map_err(|e| format!("car parse error: {e}"))?;
     let Some(route) = parsed.routes.first() else {
         return Ok(None);
     };
-    if let Some(code) = route.result_code {
-        if code != 0 {
-            return Ok(None);
-        }
+    if route.result_code.as_ref().is_some_and(car_result_failed) {
+        return Ok(None);
     }
     let Some(summary) = &route.summary else {
         return Ok(None);
@@ -1945,6 +2327,53 @@ mod tests {
                 .1
                 .as_deref(),
             Some(TRANSIT_REASON_UPSTREAM_ERROR)
+        );
+
+        let car_key = QuantizedRouteKey::new([127., 37., 127.1, 37.1], false);
+        lock(&backend.route_memo).insert(car_key, (old, CachedRouteEntry::Car(None)));
+        assert!(backend.cached_route(car_key).is_none());
+        insert_timed(
+            &mut lock(&backend.route_memo),
+            car_key,
+            CachedRouteEntry::Car(None),
+            16,
+        );
+        assert_eq!(
+            backend
+                .fetch_car_cached(127.00001, 37., 127.1, 37.1)
+                .unwrap(),
+            None
+        );
+
+        let hit_key = QuantizedRouteKey::new([127., 37., 127.2, 37.2], false);
+        insert_timed(
+            &mut lock(&backend.route_memo),
+            hit_key,
+            CachedRouteEntry::Car(Some(CarRoute {
+                minutes: 12.0,
+                km: 4.5,
+            })),
+            16,
+        );
+        let warmed = backend.warm_car_routes(
+            [127.0, 37.0],
+            &[[127.1, 37.1], [127.2, 37.2], [127.20001, 37.20001]],
+        );
+        assert_eq!(warmed.len(), 2);
+        assert_eq!(warmed[&car_key], Ok(None));
+        assert_eq!(
+            warmed[&hit_key],
+            Ok(Some(CarRoute {
+                minutes: 12.0,
+                km: 4.5
+            }))
+        );
+        let warmed_transit = backend.warm_transit_routes([127.0, 37.0], &[[127.2, 37.2]]);
+        assert_eq!(
+            warmed_transit[&QuantizedRouteKey::new([127.0, 37.0, 127.2, 37.2], true)]
+                .1
+                .as_deref(),
+            Some(TRANSIT_REASON_KEY_MISSING)
         );
     }
 
@@ -2671,6 +3100,101 @@ mod tests {
     }
 
     #[test]
+    fn car_result_failed_accepts_zero_variants_and_rejects_nonzero_or_invalid() {
+        assert!(!car_result_failed(&serde_json::Value::Null));
+        assert!(!car_result_failed(&serde_json::json!(0)));
+        assert!(!car_result_failed(&serde_json::json!(0.0)));
+        assert!(!car_result_failed(&serde_json::json!("0")));
+        assert!(!car_result_failed(&serde_json::json!(" 0.0 ")));
+        assert!(car_result_failed(&serde_json::json!(104)));
+        assert!(car_result_failed(&serde_json::json!("104")));
+        assert!(car_result_failed(&serde_json::json!("err")));
+
+        let ok_float =
+            r#"{"routes":[{"result_code":0.0,"summary":{"duration":600,"distance":2000}}]}"#;
+        let ok_str =
+            r#"{"routes":[{"result_code":"0","summary":{"duration":600,"distance":2000}}]}"#;
+        let fail_str =
+            r#"{"routes":[{"result_code":"104","summary":{"duration":600,"distance":2000}}]}"#;
+        assert_eq!(parse_car_response(ok_float).unwrap().unwrap().minutes, 10.0);
+        assert_eq!(parse_car_response(ok_str).unwrap().unwrap().minutes, 10.0);
+        assert!(parse_car_response(fail_str).unwrap().is_none());
+    }
+
+    #[test]
+    fn institution_catalog_preserves_hq_cached_fields_distances_and_omits_coords() {
+        let raw = vec![
+            RawInstitution {
+                institution_code: 40002830,
+                name: "강남구도시관리공단".to_string(),
+                inst_type: "지방자치단체".to_string(),
+                address: Some("서울특별시 강남구 언주로 310 *근무지 별도 지정".to_string()),
+                restrict_diseases_text: Some("정신과질환".to_string()),
+                ..Default::default()
+            },
+            RawInstitution {
+                institution_code: 10003318,
+                name: "능인종합사회복지관".to_string(),
+                inst_type: "사회복지시설".to_string(),
+                address: Some("서울특별시 강남구 개포로 605".to_string()),
+                ..Default::default()
+            },
+            RawInstitution {
+                institution_code: 0,
+                name: "미지정기관".to_string(),
+                inst_type: "공공기관".to_string(),
+                address: None,
+                ..Default::default()
+            },
+        ];
+        let origin = GeocodedPoint {
+            x: 127.036,
+            y: 37.500,
+            address: "서울 강남구 역삼동 736".to_string(),
+        };
+        let mut points = HashMap::new();
+        points.insert(
+            clean_geocode_address("서울특별시 강남구 언주로 310 *근무지 별도 지정").to_owned(),
+            Some(GeocodedPoint {
+                x: 127.040,
+                y: 37.500,
+                address: "서울 강남구 역삼동".to_string(),
+            }),
+        );
+        points.insert(
+            "서울특별시 강남구 개포로 605".to_string(),
+            Some(GeocodedPoint {
+                x: 127.070,
+                y: 37.490,
+                address: "서울 강남구 개포동".to_string(),
+            }),
+        );
+        let mut cached_fields = HashMap::new();
+        cached_fields.insert(40002830, vec!["사회복지 업무지원".to_string()]);
+
+        let res = build_institution_catalog(11680, Some(&origin), raw, &points, &cached_fields);
+        assert_eq!(res.sigungu_code, 11680);
+        assert_eq!(res.total, 3);
+        assert_eq!(res.items[0].institution_code, 40002830);
+        assert!(res.items[0].is_hq_address);
+        assert_eq!(
+            res.items[0].workplace_note.as_deref(),
+            Some("근무지 별도 지정")
+        );
+        assert_eq!(res.items[0].service_fields, vec!["사회복지 업무지원"]);
+        assert_eq!(res.items[0].restrictions, vec!["정신과질환"]);
+        assert!(res.items[0].distance_m.is_some());
+        assert_eq!(res.items[2].institution_code, 0);
+        assert_eq!(res.items[2].distance_m, None);
+
+        let json = serde_json::to_value(&res).unwrap();
+        for item in json["items"].as_array().unwrap() {
+            assert!(item.get("x").is_none());
+            assert!(item.get("y").is_none());
+        }
+    }
+
+    #[test]
     fn upstream_agent_enforces_https_rejects_redirects_and_skips_4xx_retries() {
         use std::io::{Read, Write};
         use std::net::TcpListener;
@@ -2781,5 +3305,189 @@ mod tests {
         status_handle.join().unwrap();
         assert_eq!(body, "ok");
         assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn gwangju_disambiguation_token_matching_pruning_and_budae_normalization() {
+        // 경기도 광주시 vs 광주광역시 구분 및 토큰 경계 일치 검증
+        assert_eq!(
+            extract_sigungu_token("경기도 광주시 행정타운로 50").as_deref(),
+            Some("광주시")
+        );
+        assert_eq!(
+            extract_sigungu_token("광주시 행정타운로 50").as_deref(),
+            Some("광주시")
+        );
+        assert_eq!(
+            extract_sigungu_token("광주시 서구 상무중앙로 1").as_deref(),
+            Some("서구")
+        );
+
+        let gyeonggi_gwangju = r#"{"documents":[{
+            "address":{"address_name":"경기 광주시 송정동 100"},
+            "address_name":"경기 광주시 송정동 100",
+            "x":"127.255","y":"37.429"
+        }]}"#;
+        assert!(
+            parse_kakao_address_response(gyeonggi_gwangju, "경기도 광주시 행정타운로 50")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            parse_kakao_address_response(gyeonggi_gwangju, "광주시 행정타운로 50")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            parse_kakao_address_response(gyeonggi_gwangju, "광주시 서구 상무중앙로 1")
+                .unwrap()
+                .is_none()
+        );
+
+        let metro_gwangju = r#"{"documents":[{
+            "address":{"address_name":"광주 동구 서남로 1"},
+            "address_name":"광주 동구 서남로 1",
+            "x":"126.923","y":"35.146"
+        }]}"#;
+        assert!(
+            parse_kakao_address_response(metro_gwangju, "광주광역시 동구 서남로 1")
+                .unwrap()
+                .is_some()
+        );
+
+        let incheon_namdong = r#"{"documents":[{
+            "address":{"address_name":"인천 남동구 정각로 29"},
+            "address_name":"인천 남동구 정각로 29",
+            "x":"126.705","y":"37.456"
+        }]}"#;
+        assert!(
+            parse_kakao_address_response(incheon_namdong, "인천광역시 동구 금곡로 1")
+                .unwrap()
+                .is_none()
+        );
+        let busan_gangseo = r#"{"documents":[{
+            "address":{"address_name":"부산 강서구 낙동북로 477"},
+            "address_name":"부산 강서구 낙동북로 477",
+            "x":"128.980","y":"35.212"
+        }]}"#;
+        assert!(
+            parse_kakao_address_response(busan_gangseo, "부산광역시 서구 구덕로 120")
+                .unwrap()
+                .is_none()
+        );
+
+        // 만료된 None 지오코딩 엔트리 회수 검증
+        let mut memo = HashMap::new();
+        let expired = Instant::now() - Duration::from_secs(301);
+        memo.insert("expired-none".to_owned(), (expired, None));
+        for i in 1..MAX_GEOCODE_CACHE_ENTRIES {
+            memo.insert(format!("fresh-{i}"), (Instant::now(), None));
+        }
+        cache_geocode(
+            &mut memo,
+            "newly-cached".into(),
+            Some(GeocodedPoint {
+                x: 127.0,
+                y: 37.5,
+                address: "서울 강남구".into(),
+            }),
+        );
+        assert!(!memo.contains_key("expired-none"));
+        assert!(memo.contains_key("newly-cached"));
+
+        // SearchOpts 공백·빈 값 및 통합 BudaeFilter 검증
+        let parsed = SearchOpts::parse(&HashMap::from([
+            ("month".into(), "  ".into()),
+            ("budae".into(), " nonsan ".into()),
+        ]))
+        .unwrap();
+        assert_eq!(parsed.month, None);
+        assert_eq!(parsed.budae, BudaeFilter::Nonsan);
+
+        assert!(BudaeFilter::Unspecified.matches(Some("   ")));
+        assert!(BudaeFilter::Unspecified.matches(None));
+        assert!(BudaeFilter::Nonsan.matches(Some(" 육군훈련소(논산) ")));
+        assert!(BudaeFilter::Nonsan.matches(Some("논산훈련소")));
+        assert!(BudaeFilter::Other.matches(Some("제32사단")));
+        assert!(!BudaeFilter::Other.matches(Some("육군훈련소")));
+        assert!(!BudaeFilter::Other.matches(Some("")));
+    }
+
+    #[test]
+    fn kakao_key_sanitization_and_fallback_proxy_blocking() {
+        let (bad_key, bad_warnings) =
+            KakaoKey::load_from_checked(|_| Some("secret with spaces\n".to_string()), &[]);
+        assert_eq!(bad_key.as_str(), None);
+        assert_eq!(bad_warnings.len(), 1);
+        assert!(!bad_warnings[0].contains("secret"));
+
+        let (unicode_key, unicode_warnings) =
+            KakaoKey::load_from_checked(|_| Some("한글비밀키".to_string()), &[]);
+        assert_eq!(unicode_key.as_str(), None);
+        assert_eq!(unicode_warnings.len(), 1);
+
+        let backend = Backend::with_options(KakaoKey::from_option(None), false);
+        assert_eq!(
+            backend
+                .geocode_origin("서울특별시 강남구 역삼동 736")
+                .unwrap_err(),
+            FALLBACK_PROXY_DISABLED_ERR
+        );
+        assert_eq!(
+            backend.fetch_car(127.0, 37.5, 127.1, 37.6).unwrap_err(),
+            ROUTE_REASON_KEY_MISSING
+        );
+        let warmed = backend.warm_car_routes([127.0, 37.5], &[[127.1, 37.6], [127.10001, 37.6]]);
+        assert_eq!(warmed.len(), 1);
+        assert_eq!(
+            warmed.values().next().unwrap().as_ref().unwrap_err(),
+            &ROUTE_REASON_KEY_MISSING
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn secrets_file_permissions_and_non_regular_paths_are_checked() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "gongikmap-sec-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let _guard = TempDirGuard(dir.clone());
+
+        let loose_file = dir.join("loose.env");
+        fs::write(&loose_file, "KAKAO_REST_KEY=dummy_test_key_0644\n").unwrap();
+        fs::set_permissions(&loose_file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let (key_loose, warn_loose) =
+            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&loose_file));
+        assert_eq!(key_loose.as_str(), Some("dummy_test_key_0644"));
+        assert!(warn_loose.iter().any(|w| w.contains("chmod 600")));
+
+        fs::set_permissions(&loose_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let (key_strict, warn_strict) =
+            KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&loose_file));
+        assert_eq!(key_strict.as_str(), Some("dummy_test_key_0644"));
+        assert!(warn_strict.is_empty());
+        assert_eq!(
+            KakaoKey::load_from(|_| None, std::slice::from_ref(&loose_file)).as_str(),
+            Some("dummy_test_key_0644")
+        );
+
+        let (key_dir, warn_dir) = KakaoKey::load_from_checked(|_| None, std::slice::from_ref(&dir));
+        assert_eq!(key_dir.as_str(), None);
+        assert!(warn_dir.iter().any(|w| w.contains("non-regular")));
     }
 }

@@ -249,7 +249,11 @@ impl<'a> Query<'a> {
     fn parse(params: &'a Params) -> Result<Self, SearchError> {
         Ok(Self {
             opts: SearchOpts::parse(params)?,
-            seon_bok_mu: match params.get("seonBokMu").map(String::as_str) {
+            seon_bok_mu: match params
+                .get("seonBokMu")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
                 None | Some("all") => None,
                 Some(s @ ("Y" | "N")) => Some(s),
                 _ => {
@@ -334,7 +338,7 @@ pub(crate) fn competition(backend: &Backend, params: &Params) -> Result<Competit
             })?;
         let institutions = backend
             .fetch_institutions(q.sigungu)
-            .map_err(SearchError::Upstream)?;
+            .map_err(|e| SearchError::Upstream(format!("기관 목록 조회 실패: {e}")))?;
         attach_distances(&mut result.items, &institutions, |address| {
             let p = backend.geocode(address).ok().flatten()?;
             Some(haversine_m(origin.y, origin.x, p.y, p.x).round() as i64)
@@ -348,33 +352,66 @@ fn attach_distances(
     institutions: &[RawInstitution],
     distance: impl Fn(&str) -> Option<i64> + Sync,
 ) {
-    let addresses: HashMap<_, _> = institutions
+    let inst_addrs: HashMap<u64, &str> = institutions
         .iter()
+        .filter(|inst| inst.institution_code != 0)
         .filter_map(|inst| {
-            let address = clean_geocode_address(inst.address.as_deref()?);
-            (!address.is_empty()).then_some((inst.institution_code, address))
+            let raw = inst.address.as_deref()?.trim();
+            (!raw.is_empty()).then_some((inst.institution_code, raw))
         })
         .collect();
-    let needed: HashSet<_> = items
+    for item in items.iter_mut() {
+        let dir_addr = (item.institution_code != 0)
+            .then(|| inst_addrs.get(&item.institution_code).copied())
+            .flatten();
+        let slot_addr = item
+            .address
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chosen = match (dir_addr, slot_addr) {
+            (Some(dir), Some(slot))
+                if clean_geocode_address(dir).is_empty()
+                    && !clean_geocode_address(slot).is_empty() =>
+            {
+                Some(slot)
+            }
+            (Some(dir), _) => Some(dir),
+            (None, Some(slot)) => Some(slot),
+            (None, None) => None,
+        };
+        if let Some(raw) = chosen {
+            item.address = Some(raw.to_owned());
+        }
+        let note = item
+            .address
+            .as_deref()
+            .and_then(workplace_note)
+            .map(str::to_owned);
+        item.is_hq_address = note.is_some();
+        item.workplace_note = note;
+    }
+    let needed: HashSet<String> = items
         .iter()
-        .filter_map(|s| addresses.get(&s.institution_code).copied())
+        .filter_map(|item| {
+            let clean = clean_geocode_address(item.address.as_deref()?);
+            (!clean.is_empty()).then(|| clean.to_owned())
+        })
         .collect();
-    let distances: HashMap<_, _> =
-        parallel_map(needed.into_iter().collect(), |addr| (addr, distance(addr)))
-            .into_iter()
-            .collect();
-    let notes: HashMap<_, _> = institutions
-        .iter()
-        .filter_map(|i| Some((i.institution_code, workplace_note(i.address.as_deref()?)?)))
+    let distances: HashMap<String, Option<i64>> =
+        parallel_map(needed.into_iter().collect(), |addr| {
+            let dist = distance(&addr);
+            (addr, dist)
+        })
+        .into_iter()
         .collect();
     for item in items {
-        if let Some(note) = notes.get(&item.institution_code) {
-            item.workplace_note = Some((*note).to_owned());
-            item.is_hq_address = true;
-        }
-        item.distance_m = addresses
-            .get(&item.institution_code)
-            .and_then(|addr| distances[addr]);
+        item.distance_m = item
+            .address
+            .as_deref()
+            .map(clean_geocode_address)
+            .filter(|clean| !clean.is_empty())
+            .and_then(|clean| distances.get(clean).copied().flatten());
     }
 }
 
@@ -677,6 +714,21 @@ mod tests {
             items.iter().map(|s| s.distance_m).collect::<Vec<_>>(),
             [Some(1234), Some(1234), None, None, None, Some(1234)]
         );
+        assert_eq!(items[0].address.as_deref(), Some("같은 주소, *근무지"));
+        assert!(items[0].is_hq_address);
+        assert_eq!(items[0].workplace_note.as_deref(), Some("근무지"));
+
+        let mut fallback_item = raw().analyze(None);
+        fallback_item.institution_code = 777;
+        fallback_item.address = Some("기존 주소 * 본청 안내".into());
+        let mut slice = [fallback_item];
+        attach_distances(&mut slice, &[], |addr| match addr {
+            "기존 주소" => Some(456),
+            _ => panic!("unexpected fallback addr: {addr}"),
+        });
+        assert_eq!(slice[0].distance_m, Some(456));
+        assert!(slice[0].is_hq_address);
+        assert_eq!(slice[0].workplace_note.as_deref(), Some("본청 안내"));
     }
 
     #[test]
@@ -738,5 +790,43 @@ mod tests {
                 Err(SearchError::BadRequest(_))
             ));
         }
+
+        // attach_distances는 code=0 충돌을 방지하고 HQ 주소를 동기화함
+        let mut slot0 = raw().analyze(None);
+        slot0.institution_code = 0;
+        slot0.address = Some("슬롯 고유 주소".into());
+        let mut slot1 = raw().analyze(None);
+        slot1.institution_code = 500;
+        slot1.address = Some("구주소 *근무지".into());
+        let mut list = [slot0, slot1];
+        let dirs = [
+            RawInstitution {
+                institution_code: 0,
+                address: Some("잘못된 code0 주소 *근무지".into()),
+                ..Default::default()
+            },
+            RawInstitution {
+                institution_code: 500,
+                address: Some("정본 일반 주소".into()),
+                ..Default::default()
+            },
+        ];
+        attach_distances(&mut list, &dirs, |addr| match addr {
+            "슬롯 고유 주소" => Some(111),
+            "정본 일반 주소" => Some(222),
+            _ => panic!("unexpected addr: {addr}"),
+        });
+        assert_eq!(
+            (list[0].distance_m, list[0].is_hq_address),
+            (Some(111), false)
+        );
+        assert_eq!(
+            (
+                list[1].address.as_deref(),
+                list[1].distance_m,
+                list[1].is_hq_address
+            ),
+            (Some("정본 일반 주소"), Some(222), false)
+        );
     }
 }
